@@ -1,0 +1,5 @@
+dist/
+*.test
+*.out
+go.work
+.idea/
