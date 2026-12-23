@@ -1,0 +1,32 @@
+{
+  "id": "io.github.skynet2.require-2fa",
+  "name": "Require 2FA",
+  "description": "Require two-factor authentication on Mattermost Team Edition.",
+  "homepage_url": "https://github.com/skynet2/mattermost-plugin-require-2fa",
+  "support_url": "https://github.com/skynet2/mattermost-plugin-require-2fa/issues",
+  "version": "0.1.0",
+  "min_server_version": "11.7.0",
+  "server": {
+    "executables": {}
+  },
+  "settings_schema": {
+    "header": "People without 2FA are logged out and cannot log in again. See who that is with /2fa list.",
+    "settings": [
+      {
+        "key": "GraceHours",
+        "display_name": "Hours to set up 2FA",
+        "type": "number",
+        "help_text": "How long people can use the server without 2FA. The time runs from the creation of the account, or from the first time this plugin was enabled for older accounts. 0 means no time at all.",
+        "default": 24
+      },
+      {
+        "key": "AllowedUsernames",
+        "display_name": "People who do not need 2FA",
+        "type": "text",
+        "help_text": "Usernames separated by commas or spaces. Use it for service accounts.",
+        "placeholder": "@ci-runner, @backup",
+        "default": ""
+      }
+    ]
+  }
+}
