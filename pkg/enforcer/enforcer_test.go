@@ -1,7 +1,9 @@
 package enforcer_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"errors"
 	"net/http"
 	"strconv"
@@ -31,8 +33,17 @@ var (
 	maria = &model.User{Id: "id-maria", Username: "maria", MfaActive: true}
 )
 
-func config(mfa bool) *model.Config {
-	return &model.Config{ServiceSettings: model.ServiceSettings{EnableMultifactorAuthentication: &mfa}}
+// config arrives through gob, like in a real plugin. Gob drops zero values: a pointer to false becomes nil.
+func config(t *testing.T, mfa bool) *model.Config {
+	sent := model.Config{ServiceSettings: model.ServiceSettings{EnableMultifactorAuthentication: &mfa}}
+
+	var wire bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&wire).Encode(sent))
+
+	received := &model.Config{}
+	require.NoError(t, gob.NewDecoder(&wire).Decode(received))
+
+	return received
 }
 
 func appError() *model.AppError {
@@ -49,7 +60,7 @@ func newAPI(t *testing.T) *plugintest.API {
 // newEnforcingAPI is a server with 2FA turned on, where the grace period of old accounts is over.
 func newEnforcingAPI(t *testing.T) *plugintest.API {
 	api := newAPI(t)
-	api.On("GetConfig").Return(config(true))
+	api.On("GetConfig").Return(config(t, true))
 	api.On("KVGet", startKey).Return([]byte("0"), nil)
 
 	return api
@@ -100,21 +111,21 @@ func TestCheckLogin_AllowsAndLogsWhenItCannotDecide(t *testing.T) {
 		setup func(api *plugintest.API)
 	}{
 		{"2fa is turned off on the server", func(api *plugintest.API) {
-			api.On("GetConfig").Return(config(false))
+			api.On("GetConfig").Return(config(t, false))
 		}},
 		{"no server settings", func(api *plugintest.API) {
 			api.On("GetConfig").Return(nil)
 		}},
 		{"start date cannot be read", func(api *plugintest.API) {
-			api.On("GetConfig").Return(config(true))
+			api.On("GetConfig").Return(config(t, true))
 			api.On("KVGet", startKey).Return(nil, appError())
 		}},
 		{"start date is damaged", func(api *plugintest.API) {
-			api.On("GetConfig").Return(config(true))
+			api.On("GetConfig").Return(config(t, true))
 			api.On("KVGet", startKey).Return([]byte("soon"), nil)
 		}},
 		{"start date cannot be saved", func(api *plugintest.API) {
-			api.On("GetConfig").Return(config(true))
+			api.On("GetConfig").Return(config(t, true))
 			api.On("KVGet", startKey).Return(nil, nil)
 			api.On("KVCompareAndSet", startKey, []byte(nil), mock.Anything).Return(false, appError())
 		}},
@@ -135,7 +146,7 @@ func TestCheckLogin_GraceStartsWithTheFirstDecision(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := []byte(strconv.FormatInt(time.Now().UnixMilli(), 10))
 		api := newAPI(t)
-		api.On("GetConfig").Return(config(true))
+		api.On("GetConfig").Return(config(t, true))
 		api.On("KVGet", startKey).Return(nil, nil).Once()
 		api.On("KVCompareAndSet", startKey, []byte(nil), now).Return(true, nil).Once()
 		noGrant(api, "id-anna")
@@ -153,7 +164,7 @@ func TestCheckLogin_GraceStartsWithTheFirstDecision(t *testing.T) {
 
 func TestCheckLogin_UsesTheStartSavedByAnotherNode(t *testing.T) {
 	api := newAPI(t)
-	api.On("GetConfig").Return(config(true))
+	api.On("GetConfig").Return(config(t, true))
 	api.On("KVGet", startKey).Return(nil, nil).Once()
 	api.On("KVCompareAndSet", startKey, []byte(nil), mock.Anything).Return(false, nil)
 	api.On("KVGet", startKey).Return([]byte("0"), nil).Once()
@@ -199,7 +210,7 @@ func TestRun_ReadsEveryPage(t *testing.T) {
 func TestRun_BlocksNobodyWhile2FAIsOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := newAPI(t)
-		api.On("GetConfig").Return(config(false))
+		api.On("GetConfig").Return(config(t, false))
 		api.On("LogError", mock.Anything, "error", mock.Anything).Return().Once()
 
 		sweepOnce(t, newEnforcer(api, NewMockSessions(gomock.NewController(t))))
@@ -436,7 +447,7 @@ func TestWithout2FA(t *testing.T) {
 func TestWithout2FA_Fails(t *testing.T) {
 	t.Run("2fa is turned off on the server", func(t *testing.T) {
 		api := newAPI(t)
-		api.On("GetConfig").Return(config(false))
+		api.On("GetConfig").Return(config(t, false))
 
 		_, err := newEnforcer(api, NewMockSessions(gomock.NewController(t))).Without2FA(t.Context())
 

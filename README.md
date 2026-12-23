@@ -46,7 +46,7 @@ Open **System Console > Plugins > Require 2FA**.
 | Hours to set up 2FA | 24 | 0 means no time at all |
 | People who do not need 2FA | empty | usernames separated by commas or spaces, for service accounts |
 
-If a new value is invalid, the plugin keeps the old settings and writes an error to the server log.
+If a new value is invalid, the plugin keeps the old settings and an error appears in the server log. Fix the value soon: if it is still invalid when the server restarts, the plugin does not start and nobody is checked.
 
 ## What a blocked person sees
 

@@ -285,11 +285,12 @@ func (e *Enforcer) rule() (func(*model.User) bool, error) {
 
 func (e *Enforcer) check2FAOn() error {
 	config := e.server.GetConfig()
-	if config == nil || config.ServiceSettings.EnableMultifactorAuthentication == nil {
+	if config == nil {
 		return errNoConfig
 	}
 
-	if !*config.ServiceSettings.EnableMultifactorAuthentication {
+	// Config comes through gob, which turns a pointer to false into nil.
+	if enabled := config.ServiceSettings.EnableMultifactorAuthentication; enabled == nil || !*enabled {
 		return Err2FAOff
 	}
 
