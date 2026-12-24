@@ -10,8 +10,12 @@ import (
 )
 
 const (
-	pause     = 24 * time.Hour
-	keyPrefix = "reminded_"
+	pause = 24 * time.Hour
+
+	// Two keys, so that a plain reminder does not hold back the first message with a deadline. The server
+	// allows 50 characters, and a user ID has 26.
+	plainPrefix    = "reminded_"
+	deadlinePrefix = "reminded_deadline_"
 
 	// The names are those of the web and desktop apps in English.
 	steps = "How to turn it on:\n" +
@@ -40,15 +44,20 @@ func New(server Server) *Reminders {
 	return &Reminders{server: server}
 }
 
-// Remind sends the user a message, unless they got one in the last 24 hours. The deadline is the zero time
-// if there is none.
+// Remind sends the user a message, unless they got one of the same kind in the last 24 hours: with a
+// deadline or without. The deadline is the zero time if there is none.
 func (r *Reminders) Remind(user *model.User, deadline time.Time) error {
 	if err := r.ensureBot(); err != nil {
 		return err
 	}
 
+	prefix := plainPrefix
+	if !deadline.IsZero() {
+		prefix = deadlinePrefix
+	}
+
 	// Recorded before sending: after a crash or a failure a missing message is better than a repeated one.
-	first, err := r.record(user.Id)
+	first, err := r.record(prefix + user.Id)
 	if err != nil || !first {
 		return err
 	}
@@ -89,10 +98,8 @@ func (r *Reminders) ensureBot() error {
 	return nil
 }
 
-// record returns false if the user got a reminder recently.
-func (r *Reminders) record(userID string) (bool, error) {
-	key := keyPrefix + userID
-
+// record returns false if the key was recorded recently.
+func (r *Reminders) record(key string) (bool, error) {
 	// The atomic write below is enough, but it makes PostgreSQL log an error each time the key exists.
 	recent, appErr := r.server.KVGet(key)
 	if appErr != nil {

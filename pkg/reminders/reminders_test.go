@@ -16,7 +16,10 @@ import (
 	"github.com/skynet2/mattermost-plugin-require-2fa/pkg/reminders"
 )
 
-const key = "reminded_id-anna"
+const (
+	key         = "reminded_id-anna"
+	deadlineKey = "reminded_deadline_id-anna"
+)
 
 var (
 	anna     = &model.User{Id: "id-anna", Username: "anna"}
@@ -38,7 +41,7 @@ func newAPI(t *testing.T) *plugintest.API {
 }
 
 // remind returns the text that anna gets.
-func remind(t *testing.T, deadline time.Time) string {
+func remind(t *testing.T, key string, deadline time.Time) string {
 	var text string
 
 	api := newAPI(t)
@@ -58,7 +61,7 @@ func remind(t *testing.T, deadline time.Time) string {
 }
 
 func TestRemind_ExplainsTheSteps(t *testing.T) {
-	text := remind(t, never)
+	text := remind(t, key, never)
 
 	assert.Contains(t, text, "@anna")
 	assert.Contains(t, text, "**Profile > Security**")
@@ -67,7 +70,7 @@ func TestRemind_ExplainsTheSteps(t *testing.T) {
 }
 
 func TestRemind_HasNoDeadlineWithoutOne(t *testing.T) {
-	assert.NotContains(t, remind(t, never), "logged out")
+	assert.NotContains(t, remind(t, key, never), "logged out")
 }
 
 func TestRemind_NamesTheDeadline(t *testing.T) {
@@ -84,7 +87,7 @@ func TestRemind_NamesTheDeadline(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				text := remind(t, time.Now().Add(tc.left))
+				text := remind(t, deadlineKey, time.Now().Add(tc.left))
 
 				assert.Contains(t, text, tc.want)
 				assert.Contains(t, text, "administrator")
@@ -162,4 +165,22 @@ func TestRemind_ReportsAFailedPost(t *testing.T) {
 	api.On("CreatePost", mock.Anything).Return(nil, appError())
 
 	assert.Error(t, reminders.New(api).Remind(anna, never))
+}
+
+func TestRemind_PlainReminderDoesNotHoldBackTheDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newAPI(t)
+		api.On("KVGet", key).Return([]byte("1"), nil).Once()
+		api.On("KVGet", deadlineKey).Return(nil, nil).Once()
+		api.On("KVSetWithOptions", deadlineKey, mock.Anything, onceADay).Return(true, nil).Once()
+		api.On("KVGet", deadlineKey).Return([]byte("1"), nil).Once()
+		api.On("GetDirectChannel", "id-bot", "id-anna").Return(&model.Channel{Id: "id-channel"}, nil).Once()
+		api.On("CreatePost", mock.Anything).Return(&model.Post{}, nil).Once()
+		r := reminders.New(api)
+		deadline := time.Now().Add(24 * time.Hour)
+
+		require.NoError(t, r.Remind(anna, never))
+		require.NoError(t, r.Remind(anna, deadline))
+		assert.NoError(t, r.Remind(anna, deadline))
+	})
 }

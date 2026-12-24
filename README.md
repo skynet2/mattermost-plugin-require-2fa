@@ -26,7 +26,7 @@ When most people have 2FA (`/2fa list` shows who does not), start enforcing:
 
 A bot called `@require-2fa` sends them. In Enforce mode the message also says how many hours are left. People who are already blocked get no message.
 
-Each person gets at most one message in 24 hours. If one cannot be sent, the error is in the server log and the next try is a day later. A message sent shortly before you switch to Enforce delays the first one with a deadline by up to a day, so with little time to set up 2FA some people never see it. Announce the switch yourself.
+Each person gets at most one message in 24 hours. The switch to Enforce is the exception: everyone who still has time gets a message with the deadline within 5 minutes, even if they were reminded the same day. If a message cannot be sent, the error is in the server log and the next try is a day later.
 
 If a person already has the username `require-2fa`, the bot cannot be created and nobody is reminded. The error is in the server log. Blocking works without the bot.
 
