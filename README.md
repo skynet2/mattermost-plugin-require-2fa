@@ -26,7 +26,9 @@ When most people have 2FA (`/2fa list` shows who does not), start enforcing:
 
 A bot called `@require-2fa` sends them. In Enforce mode the message also says how many hours are left. People who are already blocked get no message.
 
-Each person gets at most one message in 24 hours. The switch to Enforce is the exception: everyone who still has time gets a message with the deadline within 5 minutes, even if they were reminded the same day. If a message cannot be sent, the error is in the server log and the next try is a day later.
+Each person gets at most one message in 24 hours. There are two exceptions, the command `/2fa remind` and the switch to Enforce. After the switch everyone who still has time gets a message with the deadline within 5 minutes, even if they were reminded the same day. If a message cannot be sent, the error is in the server log and the next try is a day later.
+
+To send the message now, use `/2fa remind`. The next scheduled one then comes a day later. To avoid sending it twice, the command skips people who got one in the last 5 minutes. It works for up to 15 seconds. If that is not enough for everyone, the reply says so, and running it again goes on with the rest.
 
 If a person already has the username `require-2fa`, the bot cannot be created and nobody is reminded. The error is in the server log. Blocking works without the bot.
 
@@ -49,6 +51,8 @@ Only system administrators can use them, and only they see the replies.
 | Command | What it does |
 |---|---|
 | `/2fa list` | shows who has no 2FA and when they are blocked |
+| `/2fa remind` | sends the reminder now to everyone without 2FA who is not blocked yet |
+| `/2fa remind @user...` | sends it only to these people |
 | `/2fa grant @user...` | lets people in for 24 hours to set up 2FA, in Enforce mode |
 | `/2fa help` | shows help |
 

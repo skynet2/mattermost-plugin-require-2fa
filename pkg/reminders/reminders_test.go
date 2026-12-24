@@ -3,6 +3,7 @@ package reminders_test
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -99,7 +100,7 @@ func TestRemind_NamesTheDeadline(t *testing.T) {
 func TestRemind_OnlyOnceADay(t *testing.T) {
 	t.Run("already reminded", func(t *testing.T) {
 		api := newAPI(t)
-		api.On("KVGet", key).Return([]byte("1"), nil)
+		api.On("KVGet", key).Return(sent(time.Hour), nil)
 
 		assert.NoError(t, reminders.New(api).Remind(anna, never))
 	})
@@ -115,7 +116,7 @@ func TestRemind_OnlyOnceADay(t *testing.T) {
 
 func TestRemind_KeepsTheBot(t *testing.T) {
 	api := newAPI(t)
-	api.On("KVGet", key).Return([]byte("1"), nil).Twice()
+	api.On("KVGet", key).Return(sent(time.Hour), nil).Twice()
 	r := reminders.New(api)
 
 	require.NoError(t, r.Remind(anna, never))
@@ -170,10 +171,10 @@ func TestRemind_ReportsAFailedPost(t *testing.T) {
 func TestRemind_PlainReminderDoesNotHoldBackTheDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := newAPI(t)
-		api.On("KVGet", key).Return([]byte("1"), nil).Once()
+		api.On("KVGet", key).Return(sent(time.Hour), nil).Once()
 		api.On("KVGet", deadlineKey).Return(nil, nil).Once()
 		api.On("KVSetWithOptions", deadlineKey, mock.Anything, onceADay).Return(true, nil).Once()
-		api.On("KVGet", deadlineKey).Return([]byte("1"), nil).Once()
+		api.On("KVGet", deadlineKey).Return(sent(time.Hour), nil).Once()
 		api.On("GetDirectChannel", "id-bot", "id-anna").Return(&model.Channel{Id: "id-channel"}, nil).Once()
 		api.On("CreatePost", mock.Anything).Return(&model.Post{}, nil).Once()
 		r := reminders.New(api)
@@ -182,5 +183,98 @@ func TestRemind_PlainReminderDoesNotHoldBackTheDeadline(t *testing.T) {
 		require.NoError(t, r.Remind(anna, never))
 		require.NoError(t, r.Remind(anna, deadline))
 		assert.NoError(t, r.Remind(anna, deadline))
+	})
+}
+
+// sent is a record of a message that was sent some time ago.
+func sent(ago time.Duration) []byte {
+	return []byte(strconv.FormatInt(time.Now().Add(-ago).UnixMilli(), 10))
+}
+
+func TestRemindNow_IgnoresThePauseAndStartsItAgain(t *testing.T) {
+	cases := []struct {
+		name string
+		last []byte
+	}{
+		{"first message", nil},
+		{"reminded an hour ago", sent(time.Hour)},
+		{"reminded 5 minutes ago", sent(5 * time.Minute)},
+		{"record of version 0.2.0", []byte("1")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restart := model.PluginKVSetOptions{Atomic: true, OldValue: tc.last, ExpireInSeconds: 86400}
+			api := newAPI(t)
+			api.On("KVGet", key).Return(tc.last, nil)
+			api.On("KVSetWithOptions", key, mock.Anything, restart).Return(true, nil).Once()
+			api.On("GetDirectChannel", "id-bot", "id-anna").Return(&model.Channel{Id: "id-channel"}, nil)
+			api.On("CreatePost", mock.Anything).Return(&model.Post{}, nil).Once()
+
+			got, err := reminders.New(api).RemindNow(anna, never)
+
+			require.NoError(t, err)
+			assert.True(t, got)
+		})
+	}
+}
+
+func TestRemindNow_DoesNotRepeatAMessageFromJustNow(t *testing.T) {
+	t.Run("sent a minute ago", func(t *testing.T) {
+		api := newAPI(t)
+		api.On("KVGet", key).Return(sent(time.Minute), nil)
+
+		got, err := reminders.New(api).RemindNow(anna, never)
+
+		require.NoError(t, err)
+		assert.False(t, got)
+	})
+
+	t.Run("the sweep is faster", func(t *testing.T) {
+		api := newAPI(t)
+		api.On("KVGet", key).Return(nil, nil)
+		api.On("KVSetWithOptions", key, mock.Anything, onceADay).Return(false, nil)
+
+		got, err := reminders.New(api).RemindNow(anna, never)
+
+		require.NoError(t, err)
+		assert.False(t, got)
+	})
+}
+
+func TestRemindNow_RejectsADamagedRecord(t *testing.T) {
+	api := newAPI(t)
+	api.On("KVGet", key).Return([]byte("soon"), nil)
+
+	_, err := reminders.New(api).RemindNow(anna, never)
+
+	assert.Error(t, err)
+}
+
+func TestRemind_RecordsTheTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newAPI(t)
+		api.On("KVGet", key).Return(nil, nil)
+		api.On("KVSetWithOptions", key, sent(0), onceADay).Return(true, nil).Once()
+		api.On("GetDirectChannel", "id-bot", "id-anna").Return(&model.Channel{Id: "id-channel"}, nil)
+		api.On("CreatePost", mock.Anything).Return(&model.Post{}, nil)
+
+		assert.NoError(t, reminders.New(api).Remind(anna, never))
+	})
+}
+
+// The race detector watches this one. The API mock allows a single EnsureBotUser.
+func TestReminders_WorkSideBySide(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newAPI(t)
+		api.On("KVGet", key).Return(sent(time.Minute), nil)
+		r := reminders.New(api)
+
+		go func() { assert.NoError(t, r.Remind(anna, never)) }()
+		go func() {
+			_, err := r.RemindNow(anna, never)
+			assert.NoError(t, err)
+		}()
+		synctest.Wait()
 	})
 }

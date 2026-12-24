@@ -50,7 +50,7 @@ func (f fixture) execute(text string) string {
 }
 
 func TestExecute_NeedsSystemAdmin(t *testing.T) {
-	for _, text := range []string{"/2fa", "/2fa help", "/2fa list", "/2fa grant @anna"} {
+	for _, text := range []string{"/2fa", "/2fa help", "/2fa list", "/2fa grant @anna", "/2fa remind"} {
 		t.Run(text, func(t *testing.T) {
 			assert.Equal(
 				t,
@@ -199,5 +199,95 @@ func TestExecute_RemindMode(t *testing.T) {
 	t.Run("grant changes nothing", func(t *testing.T) {
 		assert.Equal(t, "Remind mode is on, so nobody is blocked. Nothing was changed.",
 			newFixtureInMode(t, false).execute("/2fa grant @anna"))
+	})
+}
+
+func TestExecute_RemindEveryone(t *testing.T) {
+	cases := []struct {
+		name   string
+		report enforcer.Report
+		want   string
+	}{
+		{"nobody needs it", enforcer.Report{}, "Nobody needs a reminder."},
+		{"one", enforcer.Report{Sent: 1}, "Messages sent: 1"},
+		{"groups people by reason", enforcer.Report{Sent: 12, Skipped: []enforcer.Skip{
+			{Username: "anna", Reason: enforcer.ReasonBlocked},
+			{Username: "maria", Reason: enforcer.ReasonFailed},
+			{Username: "oleh", Reason: enforcer.ReasonBlocked},
+		}}, "Messages sent: 12\n\nNot sent:\n" +
+			"* already blocked, so they cannot read it: `@anna` `@oleh`\n" +
+			"* failed, the details are in the server log: `@maria`"},
+		{"time ran out", enforcer.Report{Sent: 500, Unreached: 7}, "Messages sent: 500\n\n" +
+			"**Time ran out, 7 more people were not checked.** Run the same command again now. " +
+			"It skips people who got a message in the last 5 minutes."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, true)
+			f.api.On("LogInfo", mock.Anything, "sent", mock.Anything, "requested_by", callerID).Return()
+			f.enforcer.EXPECT().RemindEveryone(gomock.Any()).Return(tc.report, nil)
+
+			assert.Equal(t, tc.want, f.execute("/2fa remind"))
+		})
+	}
+}
+
+func TestExecute_RemindCutsALongList(t *testing.T) {
+	skipped := make([]enforcer.Skip, 150)
+	for i := range skipped {
+		skipped[i] = enforcer.Skip{Username: fmt.Sprintf("user%d", i), Reason: enforcer.ReasonBlocked}
+	}
+	f := newFixture(t, true)
+	f.api.On("LogInfo", mock.Anything, "sent", mock.Anything, "requested_by", callerID).Return()
+	f.enforcer.EXPECT().RemindEveryone(gomock.Any()).Return(enforcer.Report{Skipped: skipped}, nil)
+
+	got := f.execute("/2fa remind")
+
+	assert.Equal(t, 100, strings.Count(got, "`@user"))
+	assert.Contains(t, got, "and 50 more")
+}
+
+func TestExecute_RemindUsers(t *testing.T) {
+	anna := &model.User{Id: "id-anna", Username: "anna"}
+	oleh := &model.User{Id: "id-oleh", Username: "oleh"}
+	f := newFixture(t, true)
+	f.api.On("LogInfo", mock.Anything, "sent", mock.Anything, "requested_by", callerID).Return()
+	f.api.On("GetUsersByUsernames", []string{"oleh", "anna"}).Return([]*model.User{anna, oleh}, nil)
+	f.enforcer.EXPECT().
+		RemindUsers(gomock.Any(), []*model.User{oleh, anna}).
+		Return(enforcer.Report{Sent: 2}, nil)
+
+	assert.Equal(t, "Messages sent: 2", f.execute("/2fa remind @Oleh, @anna @oleh"))
+}
+
+func TestExecute_RemindSendsNothing(t *testing.T) {
+	t.Run("unknown user", func(t *testing.T) {
+		f := newFixture(t, true)
+		f.api.On("GetUsersByUsernames", []string{"anna", "nobody"}).
+			Return([]*model.User{{Id: "id-anna", Username: "anna"}}, nil)
+
+		assert.Equal(
+			t,
+			"No such user: `@nobody`. Nothing was changed or sent.",
+			f.execute("/2fa remind @anna @nobody"),
+		)
+	})
+
+	t.Run("2fa is turned off on the server", func(t *testing.T) {
+		f := newFixture(t, true)
+		f.enforcer.EXPECT().RemindEveryone(gomock.Any()).Return(enforcer.Report{}, enforcer.Err2FAOff)
+
+		assert.Contains(t, f.execute("/2fa remind"), "turned off on this server")
+	})
+
+	t.Run("other error", func(t *testing.T) {
+		f := newFixture(t, true)
+		f.enforcer.EXPECT().
+			RemindEveryone(gomock.Any()).
+			Return(enforcer.Report{}, errors.New("database is down"))
+		f.api.On("LogError", mock.Anything, "error", "database is down").Return()
+
+		assert.Contains(t, f.execute("/2fa remind"), "Something went wrong")
 	})
 }

@@ -14,6 +14,8 @@ type Enforcer interface {
 	// Enforces is false in remind mode, where nobody is blocked.
 	Enforces() bool
 	Without2FA(ctx context.Context) ([]enforcer.Person, error)
+	RemindEveryone(ctx context.Context) (enforcer.Report, error)
+	RemindUsers(ctx context.Context, users []*model.User) (enforcer.Report, error)
 }
 
 type Grants interface {

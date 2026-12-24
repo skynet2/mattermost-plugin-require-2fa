@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -18,15 +19,19 @@ import (
 
 const (
 	trigger     = "2fa"
-	description = "See who has no 2FA and give people time to set it up"
+	description = "See who has no 2FA and remind people or give them time to set it up"
 	maxListed   = 100
 
-	helpText = "See who has no two-factor authentication and give people time to set it up.\n" +
+	helpText = "See who has no two-factor authentication and remind people or give them time to set it up.\n" +
 		"* `/2fa list`: people without 2FA, and when each of them is blocked\n" +
+		"* `/2fa remind`: send everyone without 2FA a message now\n" +
+		"* `/2fa remind @user...`: send it only to these people\n" +
 		"* `/2fa grant @user...`: let people in for 24 hours to set up 2FA\n" +
 		"* `/2fa help`: this text"
 	remindText  = "Remind mode is on, so nobody is blocked."
 	failureText = "Something went wrong. The details are in the server log."
+	offText     = "2FA is turned off on this server, so nobody is reminded or blocked. " +
+		"Set `ServiceSettings.EnableMultifactorAuthentication` to `true` first."
 )
 
 type Handler struct {
@@ -47,6 +52,11 @@ func Definition() *model.Command {
 	list := model.NewAutocompleteData("list", "", "List people without 2FA")
 	list.RoleID = model.SystemAdminRoleId
 	root.AddCommand(list)
+
+	remind := model.NewAutocompleteData("remind", "", "Send people without 2FA a message now")
+	remind.RoleID = model.SystemAdminRoleId
+	remind.AddTextArgument("People, or nothing for everyone", "[@user...]", "")
+	root.AddCommand(remind)
 
 	grant := model.NewAutocompleteData("grant", "", "Let people in for 24 hours to set up 2FA")
 	grant.RoleID = model.SystemAdminRoleId
@@ -80,6 +90,8 @@ func (h *Handler) Execute(ctx context.Context, userID, text string) string {
 	switch strings.ToLower(words[1]) {
 	case "list":
 		return h.list(ctx)
+	case "remind":
+		return h.remind(ctx, userID, words[2:])
 	case "grant":
 		return h.grant(userID, words[2:])
 	default:
@@ -90,8 +102,7 @@ func (h *Handler) Execute(ctx context.Context, userID, text string) string {
 func (h *Handler) list(ctx context.Context) string {
 	people, err := h.enforcer.Without2FA(ctx)
 	if errors.Is(err, enforcer.Err2FAOff) {
-		return "2FA is turned off on this server, so nobody is blocked. " +
-			"Set `ServiceSettings.EnableMultifactorAuthentication` to `true` first."
+		return offText
 	}
 
 	if err != nil {
@@ -132,15 +143,64 @@ func (h *Handler) grant(adminID string, args []string) string {
 		return remindText + " Nothing was changed."
 	}
 
-	usernames := make([]string, len(args))
-	for i, arg := range args {
-		usernames[i] = strings.ToLower(strings.TrimPrefix(arg, "@"))
+	users, refusal := h.resolve(args)
+	if refusal != "" {
+		return refusal
+	}
+
+	replies := make([]string, len(users))
+	for i, user := range users {
+		replies[i] = h.grantOne(adminID, user)
+	}
+
+	return strings.Join(replies, "\n")
+}
+
+// remind sends nothing if one of the names is unknown.
+func (h *Handler) remind(ctx context.Context, adminID string, args []string) string {
+	send := h.enforcer.RemindEveryone
+
+	if len(args) > 0 {
+		users, refusal := h.resolve(args)
+		if refusal != "" {
+			return refusal
+		}
+
+		send = func(ctx context.Context) (enforcer.Report, error) {
+			return h.enforcer.RemindUsers(ctx, users)
+		}
+	}
+
+	report, err := send(ctx)
+	if errors.Is(err, enforcer.Err2FAOff) {
+		return offText
+	}
+
+	if err != nil {
+		h.server.LogError("Cannot send reminders", "error", err.Error())
+		return failureText
+	}
+
+	h.server.LogInfo("Reminders sent on demand", "sent", report.Sent, "requested_by", adminID)
+
+	return describe(report)
+}
+
+// resolve returns each user once, in the order of the names, or a reply if a name is unknown.
+func (h *Handler) resolve(args []string) ([]*model.User, string) {
+	var usernames []string
+
+	for _, arg := range args {
+		username := strings.ToLower(strings.TrimPrefix(arg, "@"))
+		if !slices.Contains(usernames, username) {
+			usernames = append(usernames, username)
+		}
 	}
 
 	users, appErr := h.server.GetUsersByUsernames(usernames)
 	if appErr != nil {
-		h.server.LogError("Cannot give extra time", "error", appErr.Error())
-		return failureText
+		h.server.LogError("Cannot look up users", "error", appErr.Error())
+		return nil, failureText
 	}
 
 	byName := make(map[string]*model.User, len(users))
@@ -148,18 +208,17 @@ func (h *Handler) grant(adminID string, args []string) string {
 		byName[user.Username] = user
 	}
 
-	for _, username := range usernames {
-		if byName[username] == nil {
-			return fmt.Sprintf("No such user: %s. Nobody got extra time.", quote(username))
-		}
-	}
+	ordered := make([]*model.User, len(usernames))
 
-	replies := make([]string, len(usernames))
 	for i, username := range usernames {
-		replies[i] = h.grantOne(adminID, byName[username])
+		if byName[username] == nil {
+			return nil, fmt.Sprintf("No such user: %s. Nothing was changed or sent.", quote(username))
+		}
+
+		ordered[i] = byName[username]
 	}
 
-	return strings.Join(replies, "\n")
+	return ordered, ""
 }
 
 func (h *Handler) grantOne(adminID string, user *model.User) string {
@@ -177,6 +236,52 @@ func (h *Handler) grantOne(adminID string, user *model.User) string {
 	h.server.LogInfo("Extra time to set up 2FA", "username", user.Username, "granted_by", adminID)
 
 	return name + " can log in for the next 24 hours to set up 2FA."
+}
+
+func describe(report enforcer.Report) string {
+	if report.Sent == 0 && len(report.Skipped) == 0 && report.Unreached == 0 {
+		return "Nobody needs a reminder."
+	}
+
+	var reply strings.Builder
+
+	fmt.Fprintf(&reply, "Messages sent: %d", report.Sent)
+
+	if len(report.Skipped) > 0 {
+		reply.WriteString("\n\nNot sent:")
+	}
+
+	var reasons []enforcer.Reason
+
+	names := map[enforcer.Reason][]string{}
+
+	for _, skip := range report.Skipped {
+		if names[skip.Reason] == nil {
+			reasons = append(reasons, skip.Reason)
+		}
+
+		names[skip.Reason] = append(names[skip.Reason], quote(skip.Username))
+	}
+
+	for _, reason := range reasons {
+		people := names[reason]
+		fmt.Fprintf(&reply, "\n* %s: %s", reason, strings.Join(people[:min(len(people), maxListed)], " "))
+
+		if len(people) > maxListed {
+			fmt.Fprintf(&reply, " and %d more", len(people)-maxListed)
+		}
+	}
+
+	if report.Unreached > 0 {
+		fmt.Fprintf(
+			&reply,
+			"\n\n**Time ran out, %d more people were not checked.** Run the same command again now. "+
+				"It skips people who got a message in the last 5 minutes.",
+			report.Unreached,
+		)
+	}
+
+	return reply.String()
 }
 
 func status(person enforcer.Person) string {

@@ -666,3 +666,133 @@ func TestReminders_OneFailureDoesNotStopTheOthers(t *testing.T) {
 		})
 	}
 }
+
+func TestRemindUsers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.UnixMilli(time.Now().UnixMilli())
+		ivan := &model.User{Id: "id-ivan", Username: "ivan", CreateAt: now.UnixMilli()}
+		petro := &model.User{Id: "id-petro", Username: "petro", CreateAt: now.UnixMilli()}
+		olga := &model.User{Id: "id-olga", Username: "olga", CreateAt: now.UnixMilli()}
+		api := newEnforcingAPI(t)
+		noGrant(api, "id-anna")
+		noGrant(api, "id-ivan")
+		noGrant(api, "id-petro")
+		noGrant(api, "id-olga")
+		api.On("LogError", mock.Anything, "username", "olga", "error", mock.Anything).Return().Once()
+		store := NewMockSessions(gomock.NewController(t))
+		reminders := NewMockReminders(store.ctrl)
+		reminders.EXPECT().RemindNow(ivan, now.Add(24*time.Hour)).Return(true, nil)
+		reminders.EXPECT().RemindNow(petro, gomock.Any()).Return(false, nil)
+		reminders.EXPECT().RemindNow(olga, gomock.Any()).Return(false, errors.New("no channel"))
+
+		got, err := newEnforcerWith(api, store, reminders, &enforcing).RemindUsers(t.Context(), []*model.User{
+			anna, ivan, maria, petro, olga,
+			{Username: "bot", IsBot: true},
+			{Username: "ci-runner"},
+			{Username: "gitlab-user", AuthService: "gitlab"},
+			{Username: "gone", DeleteAt: 1},
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, enforcer.Report{Sent: 1, Skipped: []enforcer.Skip{
+			{Username: "anna", Reason: enforcer.ReasonBlocked},
+			{Username: "maria", Reason: enforcer.ReasonHas2FA},
+			{Username: "petro", Reason: enforcer.ReasonJustReminded},
+			{Username: "olga", Reason: enforcer.ReasonFailed},
+			{Username: "bot", Reason: enforcer.ReasonBot},
+			{Username: "ci-runner", Reason: enforcer.ReasonAllowed},
+			{Username: "gitlab-user", Reason: enforcer.ReasonSSO},
+			{Username: "gone", Reason: enforcer.ReasonDeactivated},
+		}}, got)
+	})
+}
+
+// Only people who need 2FA are in the report: nobody wants to read the names of all the others.
+func TestRemindEveryone(t *testing.T) {
+	bot := &model.User{Id: "id-bot", Username: "bot", IsBot: true}
+	runner := &model.User{Id: "id-ci", Username: "ci-runner"}
+	api := newAPI(t)
+	api.On("GetConfig").Return(config(t, true))
+	api.On("GetUsers", page(0)).Return([]*model.User{anna, bot, runner, maria, oleh}, nil)
+	store := NewMockSessions(gomock.NewController(t))
+	reminders := NewMockReminders(store.ctrl)
+	reminders.EXPECT().RemindNow(anna, time.Time{}).Return(true, nil)
+	reminders.EXPECT().RemindNow(oleh, time.Time{}).Return(false, nil)
+
+	got, err := newEnforcerWith(api, store, reminders, &reminding).RemindEveryone(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, enforcer.Report{
+		Sent:    1,
+		Skipped: []enforcer.Skip{{Username: "oleh", Reason: enforcer.ReasonJustReminded}},
+	}, got)
+}
+
+func TestRemindUsers_SurvivesAPanic(t *testing.T) {
+	api := newAPI(t)
+	api.On("GetConfig").Return(config(t, true))
+	api.On("LogError", mock.Anything, "username", "anna", "error", mock.Anything).Return().Once()
+	store := NewMockSessions(gomock.NewController(t))
+	reminders := NewMockReminders(store.ctrl)
+	reminders.EXPECT().RemindNow(anna, gomock.Any()).
+		DoAndReturn(func(*model.User, time.Time) (bool, error) { panic("boom") })
+	reminders.EXPECT().RemindNow(oleh, gomock.Any()).Return(true, nil)
+
+	got, err := newEnforcerWith(api, store, reminders, &reminding).
+		RemindUsers(t.Context(), []*model.User{anna, oleh})
+
+	require.NoError(t, err)
+	assert.Equal(t, enforcer.Report{
+		Sent:    1,
+		Skipped: []enforcer.Skip{{Username: "anna", Reason: enforcer.ReasonFailed}},
+	}, got)
+}
+
+func TestRemindUsers_CountsWhoWasNotReachedInTime(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	api := newAPI(t)
+	api.On("GetConfig").Return(config(t, true))
+	store := NewMockSessions(gomock.NewController(t))
+	reminders := NewMockReminders(store.ctrl)
+	reminders.EXPECT().RemindNow(anna, gomock.Any()).DoAndReturn(func(*model.User, time.Time) (bool, error) {
+		cancel()
+		return true, nil
+	})
+
+	got, err := newEnforcerWith(api, store, reminders, &reminding).
+		RemindUsers(ctx, []*model.User{anna, oleh, {Username: "ivan"}})
+
+	require.NoError(t, err)
+	assert.Equal(t, enforcer.Report{Sent: 1, Unreached: 2}, got)
+}
+
+func TestRemindNow_SendsNothingWhenItCannotDecide(t *testing.T) {
+	t.Run("2fa is turned off, everyone", func(t *testing.T) {
+		api := newAPI(t)
+		api.On("GetConfig").Return(config(t, false))
+
+		_, err := newEnforcer(api, NewMockSessions(gomock.NewController(t))).RemindEveryone(t.Context())
+
+		assert.ErrorIs(t, err, enforcer.Err2FAOff)
+	})
+
+	t.Run("2fa is turned off, one person", func(t *testing.T) {
+		api := newAPI(t)
+		api.On("GetConfig").Return(config(t, false))
+
+		_, err := newEnforcer(api, NewMockSessions(gomock.NewController(t))).
+			RemindUsers(t.Context(), []*model.User{anna})
+
+		assert.ErrorIs(t, err, enforcer.Err2FAOff)
+	})
+
+	t.Run("users cannot be read", func(t *testing.T) {
+		api := newAPI(t)
+		api.On("GetConfig").Return(config(t, true))
+		api.On("GetUsers", page(0)).Return(nil, appError())
+
+		_, err := newEnforcer(api, NewMockSessions(gomock.NewController(t))).RemindEveryone(t.Context())
+
+		assert.Error(t, err)
+	})
+}

@@ -4,7 +4,7 @@
   "description": "Remind people to use two-factor authentication on Mattermost Team Edition, or require it.",
   "homepage_url": "https://github.com/skynet2/mattermost-plugin-require-2fa",
   "support_url": "https://github.com/skynet2/mattermost-plugin-require-2fa/issues",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "min_server_version": "11.7.0",
   "server": {
     "executables": {}

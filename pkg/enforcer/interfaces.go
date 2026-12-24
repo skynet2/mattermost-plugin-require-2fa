@@ -35,4 +35,6 @@ type Grants interface {
 type Reminders interface {
 	// Remind sends the user a message, at most once a day. The deadline is the zero time if there is none.
 	Remind(user *model.User, deadline time.Time) error
+	// RemindNow does not wait for a day to pass. It returns false if the user got a message just now.
+	RemindNow(user *model.User, deadline time.Time) (bool, error)
 }

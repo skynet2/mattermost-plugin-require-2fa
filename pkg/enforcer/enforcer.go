@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"time"
 
@@ -48,6 +49,35 @@ type Person struct {
 	// BlockedFrom is the zero time for allowed people, and for everyone in remind mode.
 	BlockedFrom time.Time
 }
+
+// Report is the result of a reminder that an administrator asked for.
+type Report struct {
+	Sent    int
+	Skipped []Skip
+	// Unreached is how many people were left when the time ran out.
+	Unreached int
+}
+
+type Skip struct {
+	Username string
+	Reason   Reason
+}
+
+// Reason tells an administrator why people got no message.
+type Reason string
+
+const (
+	ReasonDeactivated  Reason = "deactivated"
+	ReasonHas2FA       Reason = "already have 2FA"
+	ReasonBot          Reason = "bots"
+	ReasonSSO          Reason = "log in through single sign-on, so they cannot use 2FA here"
+	ReasonAllowed      Reason = "on the allowed list"
+	ReasonBlocked      Reason = "already blocked, so they cannot read it"
+	ReasonJustReminded Reason = "a message was sent or tried in the last 5 minutes"
+	ReasonFailed       Reason = "failed, the details are in the server log"
+
+	reasonNone Reason = ""
+)
 
 func New(
 	server Server,
@@ -110,7 +140,99 @@ func (e *Enforcer) Without2FA(ctx context.Context) ([]Person, error) {
 		return nil, err
 	}
 
-	var people []Person
+	users, err := e.usersWithout2FA(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	people := make([]Person, 0, len(users))
+
+	for _, user := range users {
+		if settings.Allows(user) {
+			people = append(people, Person{Username: user.Username, Allowed: true})
+			continue
+		}
+
+		from, err := e.deadline(user, settings, start)
+		if err != nil {
+			return nil, err
+		}
+
+		people = append(people, Person{Username: user.Username, BlockedFrom: from})
+	}
+
+	return people, nil
+}
+
+// RemindEveryone sends a message now to all active people who need 2FA. The report does not name the others.
+func (e *Enforcer) RemindEveryone(ctx context.Context) (Report, error) {
+	if err := e.check2FAOn(); err != nil {
+		return Report{}, err
+	}
+
+	users, err := e.usersWithout2FA(ctx)
+	if err != nil {
+		return Report{}, err
+	}
+
+	settings := e.settings()
+
+	return e.RemindUsers(ctx, slices.DeleteFunc(users, settings.Allows))
+}
+
+// RemindUsers sends a message now to those of the users who need 2FA, and reports why the others got none.
+func (e *Enforcer) RemindUsers(ctx context.Context, users []*model.User) (Report, error) {
+	settings := e.settings()
+
+	start, err := e.startTime(settings)
+	if err != nil {
+		return Report{}, err
+	}
+
+	var report Report
+
+	for i, user := range users {
+		if ctx.Err() != nil {
+			report.Unreached = len(users) - i
+			break
+		}
+
+		reason := whyNot(user, settings)
+		if reason == reasonNone {
+			reason = e.remindOne(user, settings, start, e.reminders.RemindNow)
+		}
+
+		if reason == reasonNone {
+			report.Sent++
+			continue
+		}
+
+		report.Skipped = append(report.Skipped, Skip{Username: user.Username, Reason: reason})
+	}
+
+	return report, nil
+}
+
+// whyNot returns why the user does not need 2FA.
+func whyNot(user *model.User, settings policy.Settings) Reason {
+	switch {
+	case user.DeleteAt != 0:
+		return ReasonDeactivated
+	case user.IsBot:
+		return ReasonBot
+	case user.MfaActive:
+		return ReasonHas2FA
+	case !policy.Lacks2FA(user):
+		return ReasonSSO
+	case settings.Allows(user):
+		return ReasonAllowed
+	default:
+		return reasonNone
+	}
+}
+
+func (e *Enforcer) usersWithout2FA(ctx context.Context) ([]*model.User, error) {
+	var found []*model.User
 
 	for page := 0; ctx.Err() == nil; page++ {
 		users, appErr := e.server.GetUsers(
@@ -121,25 +243,13 @@ func (e *Enforcer) Without2FA(ctx context.Context) ([]Person, error) {
 		}
 
 		for _, user := range users {
-			if !policy.Lacks2FA(user) {
-				continue
+			if policy.Lacks2FA(user) {
+				found = append(found, user)
 			}
-
-			if settings.Allows(user) {
-				people = append(people, Person{Username: user.Username, Allowed: true})
-				continue
-			}
-
-			from, err := e.deadline(user, settings, start)
-			if err != nil {
-				return nil, err
-			}
-
-			people = append(people, Person{Username: user.Username, BlockedFrom: from})
 		}
 
 		if len(users) < usersPerPage {
-			return people, nil
+			return found, nil
 		}
 	}
 
@@ -305,39 +415,61 @@ func (e *Enforcer) remind(
 			return
 		}
 
-		if !policy.Lacks2FA(user) || settings.Allows(user) {
+		if whyNot(user, settings) != reasonNone {
 			continue
 		}
 
-		e.remindOne(user, settings, start)
+		e.remindOne(user, settings, start, func(user *model.User, deadline time.Time) (bool, error) {
+			return true, e.reminders.Remind(user, deadline)
+		})
 	}
 }
 
-// remindOne only logs a failure, a panic too, so that the others still get their message.
-func (e *Enforcer) remindOne(user *model.User, settings policy.Settings, start time.Time) {
+// remindOne returns why the user got no message. It only logs a failure, a panic too, so that the others
+// still get theirs.
+func (e *Enforcer) remindOne(
+	user *model.User,
+	settings policy.Settings,
+	start time.Time,
+	send func(user *model.User, deadline time.Time) (bool, error),
+) Reason {
+	result := ReasonFailed
+
 	fail := func(reason string) {
 		e.server.LogError("Cannot send a reminder", "username", user.Username, "error", reason)
 	}
 
-	defer func() {
-		if reason := recover(); reason != nil {
-			fail(fmt.Sprintf("panic: %v\n%s", reason, debug.Stack()))
+	func() {
+		defer func() {
+			if reason := recover(); reason != nil {
+				fail(fmt.Sprintf("panic: %v\n%s", reason, debug.Stack()))
+			}
+		}()
+
+		deadline, err := e.deadline(user, settings, start)
+		if err != nil {
+			fail(err.Error())
+			return
+		}
+
+		if settings.Enforce && !time.Now().Before(deadline) {
+			result = ReasonBlocked
+			return
+		}
+
+		sent, err := send(user, deadline)
+
+		switch {
+		case err != nil:
+			fail(err.Error())
+		case sent:
+			result = reasonNone
+		default:
+			result = ReasonJustReminded
 		}
 	}()
 
-	deadline, err := e.deadline(user, settings, start)
-	if err != nil {
-		fail(err.Error())
-		return
-	}
-
-	if settings.Enforce && !time.Now().Before(deadline) {
-		return
-	}
-
-	if err := e.reminders.Remind(user, deadline); err != nil {
-		fail(err.Error())
-	}
+	return result
 }
 
 // deadline returns when the user is blocked, extra time included, or the zero time in remind mode.

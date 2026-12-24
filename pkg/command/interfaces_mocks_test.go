@@ -13,6 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 
+	model "github.com/mattermost/mattermost/server/public/model"
 	enforcer "github.com/skynet2/mattermost-plugin-require-2fa/pkg/enforcer"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -53,6 +54,36 @@ func (m *MockEnforcer) Enforces() bool {
 func (mr *MockEnforcerMockRecorder) Enforces() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Enforces", reflect.TypeOf((*MockEnforcer)(nil).Enforces))
+}
+
+// RemindEveryone mocks base method.
+func (m *MockEnforcer) RemindEveryone(ctx context.Context) (enforcer.Report, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemindEveryone", ctx)
+	ret0, _ := ret[0].(enforcer.Report)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RemindEveryone indicates an expected call of RemindEveryone.
+func (mr *MockEnforcerMockRecorder) RemindEveryone(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemindEveryone", reflect.TypeOf((*MockEnforcer)(nil).RemindEveryone), ctx)
+}
+
+// RemindUsers mocks base method.
+func (m *MockEnforcer) RemindUsers(ctx context.Context, users []*model.User) (enforcer.Report, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemindUsers", ctx, users)
+	ret0, _ := ret[0].(enforcer.Report)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RemindUsers indicates an expected call of RemindUsers.
+func (mr *MockEnforcerMockRecorder) RemindUsers(ctx, users any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemindUsers", reflect.TypeOf((*MockEnforcer)(nil).RemindUsers), ctx, users)
 }
 
 // Without2FA mocks base method.

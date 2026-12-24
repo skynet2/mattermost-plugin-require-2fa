@@ -134,3 +134,18 @@ func (mr *MockRemindersMockRecorder) Remind(user, deadline any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Remind", reflect.TypeOf((*MockReminders)(nil).Remind), user, deadline)
 }
+
+// RemindNow mocks base method.
+func (m *MockReminders) RemindNow(user *model.User, deadline time.Time) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemindNow", user, deadline)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RemindNow indicates an expected call of RemindNow.
+func (mr *MockRemindersMockRecorder) RemindNow(user, deadline any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemindNow", reflect.TypeOf((*MockReminders)(nil).RemindNow), user, deadline)
+}
