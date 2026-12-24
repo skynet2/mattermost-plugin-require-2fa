@@ -21,10 +21,11 @@ const (
 	description = "See who has no 2FA and give people time to set it up"
 	maxListed   = 100
 
-	helpText = "People without two-factor authentication cannot use this server.\n" +
+	helpText = "See who has no two-factor authentication and give people time to set it up.\n" +
 		"* `/2fa list`: people without 2FA, and when each of them is blocked\n" +
 		"* `/2fa grant @user...`: let people in for 24 hours to set up 2FA\n" +
 		"* `/2fa help`: this text"
+	remindText  = "Remind mode is on, so nobody is blocked."
 	failureText = "Something went wrong. The details are in the server log."
 )
 
@@ -104,10 +105,14 @@ func (h *Handler) list(ctx context.Context) string {
 
 	var reply strings.Builder
 
+	if !h.enforcer.Enforces() {
+		reply.WriteString(remindText + "\n\n")
+	}
+
 	fmt.Fprintf(&reply, "People without 2FA: %d", len(people))
 
 	for _, person := range people[:min(len(people), maxListed)] {
-		fmt.Fprintf(&reply, "\n* %s: %s", quote(person.Username), status(person))
+		fmt.Fprintf(&reply, "\n* %s%s", quote(person.Username), status(person))
 	}
 
 	if len(people) > maxListed {
@@ -121,6 +126,10 @@ func (h *Handler) list(ctx context.Context) string {
 func (h *Handler) grant(adminID string, args []string) string {
 	if len(args) == 0 {
 		return "Usage: `/2fa grant @user...`"
+	}
+
+	if !h.enforcer.Enforces() {
+		return remindText + " Nothing was changed."
 	}
 
 	usernames := make([]string, len(args))
@@ -172,15 +181,19 @@ func (h *Handler) grantOne(adminID string, user *model.User) string {
 
 func status(person enforcer.Person) string {
 	if person.Allowed {
-		return "on the allowed list"
+		return ": on the allowed list"
+	}
+
+	if person.BlockedFrom.IsZero() {
+		return ""
 	}
 
 	left := time.Until(person.BlockedFrom)
 	if left <= 0 {
-		return "blocked"
+		return ": blocked"
 	}
 
-	return fmt.Sprintf("blocked in %.0f h", math.Ceil(left.Hours()))
+	return fmt.Sprintf(": blocked in %.0f h", math.Ceil(left.Hours()))
 }
 
 func quote(username string) string {

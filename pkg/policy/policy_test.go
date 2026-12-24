@@ -38,7 +38,10 @@ func TestBlocks_Blocked(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.True(t, policy.Settings{Grace: 24 * time.Hour}.Blocks(tc.user, start, later))
+			assert.True(
+				t,
+				policy.Settings{Enforce: true, Grace: 24 * time.Hour}.Blocks(tc.user, start, later),
+			)
 		})
 	}
 }
@@ -55,7 +58,7 @@ func TestBlocks_NotBlocked(t *testing.T) {
 		{"gitlab login", account(func(u *model.User) { u.AuthService = "gitlab" })},
 		{"saml login", account(func(u *model.User) { u.AuthService = model.UserAuthServiceSaml })},
 	}
-	settings := policy.Settings{Allowed: map[string]bool{"ci-runner": true}}
+	settings := policy.Settings{Enforce: true, Allowed: map[string]bool{"ci-runner": true}}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,7 +91,11 @@ func TestBlocks_Grace(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, policy.Settings{Grace: tc.grace}.Blocks(tc.user, start, tc.now))
+			assert.Equal(
+				t,
+				tc.want,
+				policy.Settings{Enforce: true, Grace: tc.grace}.Blocks(tc.user, start, tc.now),
+			)
 		})
 	}
 }
@@ -113,7 +120,7 @@ func TestParse_Valid(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := policy.Parse(tc.grace, tc.allowed)
+			got, err := policy.Parse("remind", tc.grace, tc.allowed)
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
@@ -124,9 +131,34 @@ func TestParse_Valid(t *testing.T) {
 func TestParse_Invalid(t *testing.T) {
 	for _, grace := range []string{"-1", "", "soon", "1.5", "99999999999", "87601"} {
 		t.Run(grace, func(t *testing.T) {
-			_, err := policy.Parse(grace, "")
+			_, err := policy.Parse("enforce", grace, "")
 
 			assert.ErrorContains(t, err, "GraceHours")
 		})
 	}
+}
+
+func TestParse_Mode(t *testing.T) {
+	for mode, enforce := range map[string]bool{"remind": false, "enforce": true} {
+		t.Run(mode, func(t *testing.T) {
+			got, err := policy.Parse(mode, "24", "")
+
+			require.NoError(t, err)
+			assert.Equal(t, enforce, got.Enforce)
+		})
+	}
+}
+
+func TestParse_InvalidMode(t *testing.T) {
+	for _, mode := range []string{"", "Enforce", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			_, err := policy.Parse(mode, "24", "")
+
+			assert.ErrorContains(t, err, "Mode")
+		})
+	}
+}
+
+func TestBlocks_NobodyInRemindMode(t *testing.T) {
+	assert.False(t, policy.Settings{}.Blocks(account(unchanged), start, later))
 }

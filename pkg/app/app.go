@@ -19,6 +19,7 @@ import (
 	"github.com/skynet2/mattermost-plugin-require-2fa/pkg/enforcer"
 	"github.com/skynet2/mattermost-plugin-require-2fa/pkg/grants"
 	"github.com/skynet2/mattermost-plugin-require-2fa/pkg/policy"
+	"github.com/skynet2/mattermost-plugin-require-2fa/pkg/reminders"
 	"github.com/skynet2/mattermost-plugin-require-2fa/pkg/sessions"
 )
 
@@ -52,7 +53,7 @@ func (p *Plugin) OnConfigurationChange() error {
 	p.settings.Store(&settings)
 
 	if running := p.running.Load(); running != nil {
-		running.enforcer.Wake()
+		running.enforcer.SettingsChanged()
 	}
 
 	return nil
@@ -69,9 +70,15 @@ func (p *Plugin) OnActivate() error {
 
 	database := pluginapi.NewClient(p.API, p.Driver).Store
 	extraTime := grants.NewStore(p.API)
-	rule := enforcer.New(p.API, sessions.NewStore(database), extraTime, func() policy.Settings {
-		return *p.settings.Load()
-	})
+	rule := enforcer.New(
+		p.API,
+		sessions.NewStore(database),
+		extraTime,
+		reminders.New(p.API),
+		func() policy.Settings {
+			return *p.settings.Load()
+		},
+	)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -168,6 +175,13 @@ func (p *Plugin) loadSettings() (policy.Settings, error) {
 	// The System Console can save a number as text. The server sends the keys in lower case.
 	graceHours := strings.Trim(string(raw["gracehours"]), `"`)
 
+	mode := policy.ModeRemind
+	if value, ok := raw["mode"]; ok {
+		if err := json.Unmarshal(value, &mode); err != nil {
+			return policy.Settings{}, fmt.Errorf("the setting Mode must be text: %w", err)
+		}
+	}
+
 	var allowed string
 	if names, ok := raw["allowedusernames"]; ok {
 		if err := json.Unmarshal(names, &allowed); err != nil {
@@ -175,5 +189,5 @@ func (p *Plugin) loadSettings() (policy.Settings, error) {
 		}
 	}
 
-	return policy.Parse(graceHours, allowed)
+	return policy.Parse(mode, graceHours, allowed)
 }

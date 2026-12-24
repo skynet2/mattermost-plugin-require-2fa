@@ -1,4 +1,5 @@
-// Package enforcer refuses logins and ends sessions of people without two-factor authentication.
+// Package enforcer refuses logins and ends sessions of people without two-factor authentication, or only
+// reminds them to turn it on.
 package enforcer
 
 import (
@@ -7,7 +8,6 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/mattermost/mattermost/server/public/model"
@@ -32,42 +32,67 @@ var (
 )
 
 type Enforcer struct {
-	server   Server
-	sessions Sessions
-	grants   Grants
-	settings func() policy.Settings
-	wake     chan struct{}
-	start    atomic.Pointer[time.Time]
+	server    Server
+	sessions  Sessions
+	grants    Grants
+	reminders Reminders
+	settings  func() policy.Settings
+	wake      chan struct{}
 }
 
 // Person is someone without 2FA who could turn it on.
 type Person struct {
 	Username string
-	// Allowed people are never blocked. BlockedFrom is not set for them.
-	Allowed     bool
+	// Allowed people are never blocked.
+	Allowed bool
+	// BlockedFrom is the zero time for allowed people, and for everyone in remind mode.
 	BlockedFrom time.Time
 }
 
-func New(server Server, sessions Sessions, grants Grants, settings func() policy.Settings) *Enforcer {
+func New(
+	server Server,
+	sessions Sessions,
+	grants Grants,
+	reminders Reminders,
+	settings func() policy.Settings,
+) *Enforcer {
 	return &Enforcer{
-		server:   server,
-		sessions: sessions,
-		grants:   grants,
-		settings: settings,
-		wake:     make(chan struct{}, 1),
+		server:    server,
+		sessions:  sessions,
+		grants:    grants,
+		reminders: reminders,
+		settings:  settings,
+		wake:      make(chan struct{}, 1),
 	}
+}
+
+// Enforces is false in remind mode, where nobody is blocked.
+func (e *Enforcer) Enforces() bool {
+	return e.settings().Enforce
+}
+
+// SettingsChanged must be called after every change of the settings.
+func (e *Enforcer) SettingsChanged() {
+	// Not left to the sweep: the mode could be back to enforce before it runs.
+	e.clearStart()
+	e.Wake()
 }
 
 // CheckLogin returns the reason to refuse the login, or nothing to allow it. It allows the login when it
 // cannot decide.
 func (e *Enforcer) CheckLogin(user *model.User) string {
-	blocks, err := e.rule()
+	settings := e.settings()
+	if !settings.Enforce {
+		return ""
+	}
+
+	start, err := e.startTime(settings)
 	if err != nil {
 		e.server.LogError("Cannot check 2FA, login allowed", "error", err.Error())
 		return ""
 	}
 
-	if !blocks(user) || e.hasGrant(user) {
+	if !settings.Blocks(user, start, time.Now()) || e.hasGrant(user) {
 		return ""
 	}
 
@@ -78,16 +103,12 @@ func (e *Enforcer) CheckLogin(user *model.User) string {
 
 // Without2FA lists the active people who can turn 2FA on and have not done it.
 func (e *Enforcer) Without2FA(ctx context.Context) ([]Person, error) {
-	if err := e.check2FAOn(); err != nil {
-		return nil, err
-	}
+	settings := e.settings()
 
-	start, err := e.startTime()
+	start, err := e.startTime(settings)
 	if err != nil {
 		return nil, err
 	}
-
-	settings := e.settings()
 
 	var people []Person
 
@@ -109,15 +130,9 @@ func (e *Enforcer) Without2FA(ctx context.Context) ([]Person, error) {
 				continue
 			}
 
-			from := settings.BlockedFrom(user, start)
-
-			until, err := e.grants.Until(user.Id)
+			from, err := e.deadline(user, settings, start)
 			if err != nil {
 				return nil, err
-			}
-
-			if until.After(from) {
-				from = until
 			}
 
 			people = append(people, Person{Username: user.Username, BlockedFrom: from})
@@ -131,7 +146,7 @@ func (e *Enforcer) Without2FA(ctx context.Context) ([]Person, error) {
 	return nil, ctx.Err()
 }
 
-// Run logs out blocked users at once, every few minutes and after Wake, until ctx is done.
+// Run logs out blocked users and sends reminders at once, every few minutes and after Wake, until ctx is done.
 func (e *Enforcer) Run(ctx context.Context) {
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
@@ -158,13 +173,17 @@ func (e *Enforcer) Wake() {
 func (e *Enforcer) sweep(ctx context.Context) {
 	defer e.logPanic()
 
+	e.clearStart()
+
 	failures := 0
 
 	for page := 0; ctx.Err() == nil; page++ {
 		// Ask again for every page: an administrator can turn 2FA off during a long sweep.
-		blocks, err := e.rule()
+		settings := e.settings()
+
+		start, err := e.startTime(settings)
 		if err != nil {
-			e.server.LogError("Cannot check 2FA, nobody is logged out", "error", err.Error())
+			e.server.LogError("Cannot check 2FA, nobody is logged out or reminded", "error", err.Error())
 			return
 		}
 
@@ -184,7 +203,8 @@ func (e *Enforcer) sweep(ctx context.Context) {
 
 		failures = 0
 
-		e.logOut(ctx, users, blocks)
+		e.logOut(ctx, users, settings, start)
+		e.remind(ctx, users, settings, start)
 
 		if len(users) < usersPerPage {
 			return
@@ -192,13 +212,20 @@ func (e *Enforcer) sweep(ctx context.Context) {
 	}
 }
 
-func (e *Enforcer) logOut(ctx context.Context, users []*model.User, blocks func(*model.User) bool) {
+func (e *Enforcer) logOut(
+	ctx context.Context,
+	users []*model.User,
+	settings policy.Settings,
+	start time.Time,
+) {
 	var blocked []*model.User
 
 	var ids []string
 
+	now := time.Now()
+
 	for _, user := range users {
-		if blocks(user) {
+		if settings.Blocks(user, start, now) {
 			blocked = append(blocked, user)
 			ids = append(ids, user.Id)
 		}
@@ -230,7 +257,8 @@ func (e *Enforcer) revoke(ctx context.Context, user *model.User, open []sessions
 	ended := 0
 
 	for _, session := range open {
-		if ctx.Err() != nil {
+		// The mode can change to remind during a long sweep.
+		if ctx.Err() != nil || !e.Enforces() {
 			break
 		}
 
@@ -265,22 +293,71 @@ func (e *Enforcer) hasGrant(user *model.User) bool {
 	return time.Now().Before(until)
 }
 
-// rule returns the decision for the present moment, or an error if there is no basis for one.
-func (e *Enforcer) rule() (func(*model.User) bool, error) {
-	if err := e.check2FAOn(); err != nil {
-		return nil, err
+// remind writes to everyone who can still turn 2FA on.
+func (e *Enforcer) remind(
+	ctx context.Context,
+	users []*model.User,
+	settings policy.Settings,
+	start time.Time,
+) {
+	for _, user := range users {
+		if ctx.Err() != nil {
+			return
+		}
+
+		if !policy.Lacks2FA(user) || settings.Allows(user) {
+			continue
+		}
+
+		e.remindOne(user, settings, start)
+	}
+}
+
+// remindOne only logs a failure, a panic too, so that the others still get their message.
+func (e *Enforcer) remindOne(user *model.User, settings policy.Settings, start time.Time) {
+	fail := func(reason string) {
+		e.server.LogError("Cannot send a reminder", "username", user.Username, "error", reason)
 	}
 
-	start, err := e.startTime()
+	defer func() {
+		if reason := recover(); reason != nil {
+			fail(fmt.Sprintf("panic: %v\n%s", reason, debug.Stack()))
+		}
+	}()
+
+	deadline, err := e.deadline(user, settings, start)
 	if err != nil {
-		return nil, err
+		fail(err.Error())
+		return
 	}
 
-	settings, now := e.settings(), time.Now()
+	if settings.Enforce && !time.Now().Before(deadline) {
+		return
+	}
 
-	return func(user *model.User) bool {
-		return settings.Blocks(user, start, now)
-	}, nil
+	if err := e.reminders.Remind(user, deadline); err != nil {
+		fail(err.Error())
+	}
+}
+
+// deadline returns when the user is blocked, extra time included, or the zero time in remind mode.
+func (e *Enforcer) deadline(user *model.User, settings policy.Settings, start time.Time) (time.Time, error) {
+	if !settings.Enforce {
+		return time.Time{}, nil
+	}
+
+	from := settings.BlockedFrom(user, start)
+
+	until, err := e.grants.Until(user.Id)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	if until.After(from) {
+		return until, nil
+	}
+
+	return from, nil
 }
 
 func (e *Enforcer) check2FAOn() error {
@@ -297,11 +374,16 @@ func (e *Enforcer) check2FAOn() error {
 	return nil
 }
 
-// startTime returns when enforcement began. The first call ever saves the current time, and that happens
-// only while people can set up 2FA, so nobody loses grace time to a server that does not let them.
-func (e *Enforcer) startTime() (time.Time, error) {
-	if start := e.start.Load(); start != nil {
-		return *start, nil
+// startTime returns when enforcement began, or the zero time in remind mode. It fails while 2FA is off. The
+// first call in enforce mode saves the current time, so the countdown never runs while people cannot set up
+// 2FA.
+func (e *Enforcer) startTime(settings policy.Settings) (time.Time, error) {
+	if err := e.check2FAOn(); err != nil {
+		return time.Time{}, err
+	}
+
+	if !settings.Enforce {
+		return time.Time{}, nil
 	}
 
 	raw, appErr := e.server.KVGet(startKey)
@@ -330,10 +412,18 @@ func (e *Enforcer) startTime() (time.Time, error) {
 		return time.Time{}, fmt.Errorf("the start date is damaged: %w", err)
 	}
 
-	start := time.UnixMilli(millis)
-	e.start.Store(&start)
+	return time.UnixMilli(millis), nil
+}
 
-	return start, nil
+// clearStart forgets the start in remind mode, so that enforcing again gives everyone the full time.
+func (e *Enforcer) clearStart() {
+	if e.Enforces() {
+		return
+	}
+
+	if appErr := e.server.KVDelete(startKey); appErr != nil {
+		e.server.LogError("Cannot clear the start date", "error", appErr.Error())
+	}
 }
 
 func (e *Enforcer) logPanic() {

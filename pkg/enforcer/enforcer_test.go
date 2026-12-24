@@ -70,10 +70,33 @@ func noGrant(api *plugintest.API, userID string) {
 	api.On("KVGet", "grant_"+userID).Return(nil, nil)
 }
 
-func newEnforcer(api *plugintest.API, store enforcer.Sessions) *enforcer.Enforcer {
-	return enforcer.New(api, store, grants.NewStore(api), func() policy.Settings {
-		return policy.Settings{Grace: 24 * time.Hour, Allowed: map[string]bool{"ci-runner": true}}
-	})
+var (
+	enforcing = policy.Settings{
+		Enforce: true,
+		Grace:   24 * time.Hour,
+		Allowed: map[string]bool{"ci-runner": true},
+	}
+	reminding = policy.Settings{Grace: 24 * time.Hour, Allowed: map[string]bool{"ci-runner": true}}
+)
+
+// newEnforcer enforces and expects no reminders.
+func newEnforcer(api *plugintest.API, store *MockSessions) *enforcer.Enforcer {
+	return newEnforcerWith(api, store, NewMockReminders(store.ctrl), &enforcing)
+}
+
+func newEnforcerWith(
+	api *plugintest.API,
+	store *MockSessions,
+	reminders *MockReminders,
+	settings *policy.Settings,
+) *enforcer.Enforcer {
+	return enforcer.New(
+		api,
+		store,
+		grants.NewStore(api),
+		reminders,
+		func() policy.Settings { return *settings },
+	)
 }
 
 func page(number int) *model.UserGetOptions {
@@ -149,6 +172,7 @@ func TestCheckLogin_GraceStartsWithTheFirstDecision(t *testing.T) {
 		api.On("GetConfig").Return(config(t, true))
 		api.On("KVGet", startKey).Return(nil, nil).Once()
 		api.On("KVCompareAndSet", startKey, []byte(nil), now).Return(true, nil).Once()
+		api.On("KVGet", startKey).Return(now, nil).Once()
 		noGrant(api, "id-anna")
 		api.On("LogWarn", mock.Anything, "username", "anna").Return().Once()
 		e := newEnforcer(api, NewMockSessions(gomock.NewController(t)))
@@ -179,6 +203,7 @@ func TestRun_LogsOutBlockedUsers(t *testing.T) {
 		api := newEnforcingAPI(t)
 		api.On("GetUsers", page(0)).Return([]*model.User{anna, maria, oleh}, nil).Once()
 		noGrant(api, "id-anna")
+		noGrant(api, "id-oleh")
 		api.On("RevokeSession", "s1").Return(nil).Once()
 		api.On("RevokeSession", "s2").Return(nil).Once()
 		api.On("LogWarn", mock.Anything, "username", "anna", "sessions", 2).Return().Once()
@@ -200,6 +225,7 @@ func TestRun_ReadsEveryPage(t *testing.T) {
 		api := newEnforcingAPI(t)
 		api.On("GetUsers", page(0)).Return(full, nil).Once()
 		api.On("GetUsers", page(1)).Return([]*model.User{anna}, nil).Once()
+		noGrant(api, "id-anna")
 		store := NewMockSessions(gomock.NewController(t))
 		store.EXPECT().List(gomock.Any(), []string{"id-anna"}).Return(nil, nil)
 
@@ -242,6 +268,7 @@ func TestRun_GoesOnAfterAFailure(t *testing.T) {
 			api := newEnforcingAPI(t)
 			api.On("GetUsers", page(0)).Return(nil, appError()).Once()
 			api.On("GetUsers", page(1)).Return([]*model.User{anna}, nil).Once()
+			noGrant(api, "id-anna")
 			api.On("LogError", mock.Anything, "error", mock.Anything).Return().Once()
 			store := NewMockSessions(gomock.NewController(t))
 			store.EXPECT().List(gomock.Any(), []string{"id-anna"}).Return(nil, nil)
@@ -259,6 +286,8 @@ func TestRun_GoesOnAfterAFailure(t *testing.T) {
 			api := newEnforcingAPI(t)
 			api.On("GetUsers", page(0)).Return(full, nil).Once()
 			api.On("GetUsers", page(1)).Return([]*model.User{oleh}, nil).Once()
+			noGrant(api, "id-anna")
+			noGrant(api, "id-oleh")
 			api.On("LogError", mock.Anything, "error", mock.Anything).Return().Once()
 			store := NewMockSessions(gomock.NewController(t))
 			store.EXPECT().List(gomock.Any(), gomock.Len(200)).Return(nil, errors.New("database is down"))
@@ -386,13 +415,16 @@ func TestGrant_KeepsSessions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := newEnforcingAPI(t)
 		api.On("GetUsers", page(0)).Return([]*model.User{anna}, nil)
-		granted(api, "id-anna", time.Now().Add(time.Hour))
+		until := time.Now().Add(time.Hour)
+		granted(api, "id-anna", until)
 		store := NewMockSessions(gomock.NewController(t))
+		reminders := NewMockReminders(store.ctrl)
+		reminders.EXPECT().Remind(anna, time.UnixMilli(until.UnixMilli())).Return(nil)
 		store.EXPECT().
 			List(gomock.Any(), gomock.Any()).
 			Return([]sessions.Session{{ID: "s1", UserID: "id-anna"}}, nil)
 
-		sweepOnce(t, newEnforcer(api, store))
+		sweepOnce(t, newEnforcerWith(api, store, reminders, &enforcing))
 	})
 }
 
@@ -410,7 +442,7 @@ func TestGrant_UnreadableGrantBlocksNobody(t *testing.T) {
 			api := newEnforcingAPI(t)
 			api.On("GetUsers", page(0)).Return([]*model.User{anna}, nil)
 			api.On("KVGet", "grant_id-anna").Return(nil, appError())
-			api.On("LogError", mock.Anything, "username", "anna", "error", mock.Anything).Return().Once()
+			api.On("LogError", mock.Anything, "username", "anna", "error", mock.Anything).Return().Twice()
 			store := NewMockSessions(gomock.NewController(t))
 			store.EXPECT().List(gomock.Any(), gomock.Any()).
 				Return([]sessions.Session{{ID: "s1", UserID: "id-anna"}}, nil)
@@ -462,4 +494,175 @@ func TestWithout2FA_Fails(t *testing.T) {
 
 		assert.Error(t, err)
 	})
+}
+
+func TestRemindMode_NeverRefusesALogin(t *testing.T) {
+	store := NewMockSessions(gomock.NewController(t))
+	e := newEnforcerWith(newAPI(t), store, NewMockReminders(store.ctrl), &reminding)
+
+	assert.Empty(t, e.CheckLogin(anna))
+}
+
+// The mocks allow no request for sessions and no start date.
+func TestRemindMode_RemindsEveryoneWithout2FA(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &model.User{Id: "id-ci", Username: "ci-runner"}
+		bot := &model.User{Id: "id-bot", Username: "bot", IsBot: true}
+		api := newAPI(t)
+		api.On("GetConfig").Return(config(t, true))
+		api.On("KVDelete", startKey).Return(nil)
+		api.On("GetUsers", page(0)).Return([]*model.User{anna, bot, runner, maria, oleh}, nil)
+		store := NewMockSessions(gomock.NewController(t))
+		reminders := NewMockReminders(store.ctrl)
+		reminders.EXPECT().Remind(anna, time.Time{}).Return(nil)
+		reminders.EXPECT().Remind(oleh, time.Time{}).Return(nil)
+
+		sweepOnce(t, newEnforcerWith(api, store, reminders, &reminding))
+	})
+}
+
+func TestRemindMode_SendsNothingWhile2FAIsOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newAPI(t)
+		api.On("GetConfig").Return(config(t, false))
+		api.On("KVDelete", startKey).Return(nil)
+		api.On("LogError", mock.Anything, "error", mock.Anything).Return().Once()
+		store := NewMockSessions(gomock.NewController(t))
+
+		sweepOnce(t, newEnforcerWith(api, store, NewMockReminders(store.ctrl), &reminding))
+	})
+}
+
+func TestRemindMode_ClearsTheStartAtOnce(t *testing.T) {
+	api := newAPI(t)
+	api.On("KVDelete", startKey).Return(nil).Once()
+	store := NewMockSessions(gomock.NewController(t))
+
+	newEnforcerWith(api, store, NewMockReminders(store.ctrl), &reminding).SettingsChanged()
+}
+
+func TestRemindMode_TriesAgainToClearTheStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newAPI(t)
+		api.On("GetConfig").Return(config(t, true))
+		api.On("KVDelete", startKey).Return(appError()).Once()
+		api.On("KVDelete", startKey).Return(nil)
+		api.On("LogError", mock.Anything, "error", mock.Anything).Return().Once()
+		api.On("GetUsers", page(0)).Return([]*model.User{maria}, nil)
+		store := NewMockSessions(gomock.NewController(t))
+		e := newEnforcerWith(api, store, NewMockReminders(store.ctrl), &reminding)
+
+		e.SettingsChanged()
+		sweepOnce(t, e)
+	})
+}
+
+func TestRemindMode_ListsPeopleWithoutADeadline(t *testing.T) {
+	api := newAPI(t)
+	api.On("GetConfig").Return(config(t, true))
+	api.On("GetUsers", page(0)).Return([]*model.User{anna, maria}, nil)
+	store := NewMockSessions(gomock.NewController(t))
+
+	got, err := newEnforcerWith(api, store, NewMockReminders(store.ctrl), &reminding).Without2FA(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, []enforcer.Person{{Username: "anna"}}, got)
+}
+
+func TestEnforces(t *testing.T) {
+	store := NewMockSessions(gomock.NewController(t))
+	settings := reminding
+	e := newEnforcerWith(newAPI(t), store, NewMockReminders(store.ctrl), &settings)
+
+	before := e.Enforces()
+	settings = enforcing
+
+	assert.False(t, before)
+	assert.True(t, e.Enforces())
+}
+
+// Leaving remind mode and coming back must give everyone the full time, so no old start may stay in memory.
+func TestSwitchingModes_StartsAgain(t *testing.T) {
+	settings := enforcing
+	api := newAPI(t)
+	api.On("GetConfig").Return(config(t, true))
+	api.On("KVGet", startKey).Return([]byte("0"), nil).Once()
+	noGrant(api, "id-anna")
+	api.On("LogWarn", mock.Anything, "username", "anna").Return().Once()
+	api.On("KVDelete", startKey).Return(nil).Once()
+	api.On("KVGet", startKey).Return(nil, nil).Once()
+	api.On("KVCompareAndSet", startKey, []byte(nil), mock.Anything).Return(true, nil).Once()
+	store := NewMockSessions(gomock.NewController(t))
+	e := newEnforcerWith(api, store, NewMockReminders(store.ctrl), &settings)
+
+	first := e.CheckLogin(anna)
+	settings = reminding
+	e.SettingsChanged()
+	settings = enforcing
+	e.SettingsChanged()
+
+	assert.NotEmpty(t, first)
+	assert.Empty(t, e.CheckLogin(anna))
+}
+
+func TestSwitchingToRemindMode_StopsALogoutSweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		settings := enforcing
+		api := newEnforcingAPI(t)
+		api.On("GetUsers", page(0)).Return([]*model.User{anna}, nil)
+		noGrant(api, "id-anna")
+		api.On("RevokeSession", "s1").Run(func(mock.Arguments) { settings = reminding }).Return(nil).Once()
+		api.On("LogWarn", mock.Anything, "username", "anna", "sessions", 1).Return().Once()
+		store := NewMockSessions(gomock.NewController(t))
+		store.EXPECT().List(gomock.Any(), gomock.Any()).Return([]sessions.Session{
+			{ID: "s1", UserID: "id-anna"}, {ID: "s2", UserID: "id-anna"},
+		}, nil)
+
+		sweepOnce(t, newEnforcerWith(api, store, NewMockReminders(store.ctrl), &settings))
+	})
+}
+
+func TestEnforceMode_RemindsPeopleWhoStillHaveTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.UnixMilli(time.Now().UnixMilli())
+		ivan := &model.User{Id: "id-ivan", Username: "ivan", CreateAt: now.UnixMilli()}
+		api := newEnforcingAPI(t)
+		api.On("GetUsers", page(0)).Return([]*model.User{anna, ivan}, nil)
+		noGrant(api, "id-anna")
+		noGrant(api, "id-ivan")
+		store := NewMockSessions(gomock.NewController(t))
+		store.EXPECT().List(gomock.Any(), []string{"id-anna"}).Return(nil, nil)
+		reminders := NewMockReminders(store.ctrl)
+		reminders.EXPECT().Remind(ivan, now.Add(24*time.Hour)).Return(nil)
+
+		sweepOnce(t, newEnforcerWith(api, store, reminders, &enforcing))
+	})
+}
+
+func TestReminders_OneFailureDoesNotStopTheOthers(t *testing.T) {
+	cases := []struct {
+		name string
+		fail func(user *model.User, deadline time.Time) error
+	}{
+		{"error", func(*model.User, time.Time) error { return errors.New("no channel") }},
+		{"panic", func(*model.User, time.Time) error { panic("boom") }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := newAPI(t)
+				api.On("GetConfig").Return(config(t, true))
+				api.On("KVDelete", startKey).Return(nil)
+				api.On("GetUsers", page(0)).Return([]*model.User{anna, oleh}, nil)
+				api.On("LogError", mock.Anything, "username", "anna", "error", mock.Anything).Return().Once()
+				store := NewMockSessions(gomock.NewController(t))
+				reminders := NewMockReminders(store.ctrl)
+				reminders.EXPECT().Remind(anna, gomock.Any()).DoAndReturn(tc.fail)
+				reminders.EXPECT().Remind(oleh, gomock.Any()).Return(nil)
+
+				sweepOnce(t, newEnforcerWith(api, store, reminders, &reminding))
+			})
+		})
+	}
 }

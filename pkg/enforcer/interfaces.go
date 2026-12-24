@@ -17,6 +17,7 @@ type Server interface {
 	GetUsers(options *model.UserGetOptions) ([]*model.User, *model.AppError)
 	RevokeSession(sessionID string) *model.AppError
 	KVGet(key string) ([]byte, *model.AppError)
+	KVDelete(key string) *model.AppError
 	KVCompareAndSet(key string, oldValue, newValue []byte) (bool, *model.AppError)
 	LogWarn(msg string, keyValuePairs ...any)
 	LogError(msg string, keyValuePairs ...any)
@@ -29,4 +30,9 @@ type Sessions interface {
 type Grants interface {
 	// Until returns when the user's extra time ends, or the zero time if there is none.
 	Until(userID string) (time.Time, error)
+}
+
+type Reminders interface {
+	// Remind sends the user a message, at most once a day. The deadline is the zero time if there is none.
+	Remind(user *model.User, deadline time.Time) error
 }

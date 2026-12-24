@@ -1,25 +1,40 @@
 # Require 2FA for Mattermost
 
-On Mattermost Team Edition people can turn on two-factor authentication, but the server cannot require it. The setting that does (`EnforceMultifactorAuthentication`) needs a paid license. This plugin requires it without one.
+On Mattermost Team Edition people can turn on two-factor authentication, but the server cannot require it. The setting that does (`EnforceMultifactorAuthentication`) needs a paid license. This plugin does it without one.
 
-People get 24 hours to set up 2FA. After that they are logged out and cannot log in again until an administrator lets them in.
+It has two modes:
+
+- **Remind** (default): everyone without 2FA gets a private message once a day with the steps to turn it on. Nobody is blocked.
+- **Enforce**: people also have 24 hours to do it. After that they are logged out and cannot log in again until an administrator lets them in.
 
 ## Install
 
 You need Mattermost 11.7 or later on Linux, x86-64 or arm64, with PostgreSQL.
 
-1. Set `ServiceSettings.EnableMultifactorAuthentication` to `true`. While it is off, the plugin blocks nobody and writes an error to the server log.
-2. Turn on 2FA for your own account.
-3. Tell people what is coming. The login page does not explain a refusal, see [below](#what-a-blocked-person-sees).
-4. Download the `.tar.gz` for your server from the [latest release](https://github.com/skynet2/mattermost-plugin-require-2fa/releases/latest): `linux-amd64` for x86-64, `linux-arm64` for arm64.
-5. Open **System Console > Plugins > Plugin Management** and upload the file. If uploads are turned off, set `PluginSettings.EnableUploads` to `true` in `config.json` first.
-6. Enable **Require 2FA**.
+1. Set `ServiceSettings.EnableMultifactorAuthentication` to `true`. While it is off, the plugin reminds and blocks nobody and writes an error to the server log.
+2. Download the `.tar.gz` for your server from the [latest release](https://github.com/skynet2/mattermost-plugin-require-2fa/releases/latest): `linux-amd64` for x86-64, `linux-arm64` for arm64.
+3. Open **System Console > Plugins > Plugin Management** and upload the file. If uploads are turned off, set `PluginSettings.EnableUploads` to `true` in `config.json` first.
+4. Enable **Require 2FA**. It starts in Remind mode.
 
-## Who is blocked
+When most people have 2FA (`/2fa list` shows who does not), start enforcing:
 
-Everyone without 2FA whose time is over, administrators too. For new accounts the time runs from the creation of the account. For older accounts it runs from the first time the plugin was enabled. Disabling and enabling the plugin does not start it again.
+1. Turn on 2FA for your own account.
+2. Tell people the date. The login page does not explain a refusal, see [below](#what-a-blocked-person-sees).
+3. Open **System Console > Plugins > Require 2FA** and set **Mode** to **Enforce**.
 
-These are never blocked:
+## Reminders
+
+A bot called `@require-2fa` sends them. In Enforce mode the message also says how many hours are left. People who are already blocked get no message.
+
+Each person gets at most one message in 24 hours. If one cannot be sent, the error is in the server log and the next try is a day later. A message sent shortly before you switch to Enforce delays the first one with a deadline by up to a day, so with little time to set up 2FA some people never see it. Announce the switch yourself.
+
+If a person already has the username `require-2fa`, the bot cannot be created and nobody is reminded. The error is in the server log. Blocking works without the bot.
+
+## Who is blocked in Enforce mode
+
+Everyone without 2FA whose time is over, administrators too. The time runs from the switch to Enforce, or from the creation of the account for newer accounts. Restarting the server or the plugin does not start it again. Switching back to Remind clears it, so the next switch to Enforce gives everyone the full time.
+
+These are never reminded or blocked:
 
 - bots
 - people on the allowed list in the settings
@@ -34,7 +49,7 @@ Only system administrators can use them, and only they see the replies.
 | Command | What it does |
 |---|---|
 | `/2fa list` | shows who has no 2FA and when they are blocked |
-| `/2fa grant @user...` | lets people in for 24 hours to set up 2FA |
+| `/2fa grant @user...` | lets people in for 24 hours to set up 2FA, in Enforce mode |
 | `/2fa help` | shows help |
 
 ## Settings
@@ -43,10 +58,11 @@ Open **System Console > Plugins > Require 2FA**.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Hours to set up 2FA | 24 | 0 means no time at all |
+| Mode | Remind | Remind or Enforce, see above |
+| Hours to set up 2FA | 24 | for Enforce mode, 0 means no time at all |
 | People who do not need 2FA | empty | usernames separated by commas or spaces, for service accounts |
 
-If a new value is invalid, the plugin keeps the old settings and an error appears in the server log. Fix the value soon: if it is still invalid when the server restarts, the plugin does not start and nobody is checked.
+If a new value is invalid, the plugin keeps the old settings and an error appears in the server log. Fix the value soon: if it is still invalid when the server restarts, the plugin does not start and nobody is reminded or checked.
 
 ## What a blocked person sees
 

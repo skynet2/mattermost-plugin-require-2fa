@@ -64,7 +64,7 @@ func stop(t *testing.T, p *app.Plugin) {
 func TestPlugin_RefusesLoginsWithout2FA(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, api := newPlugin(t)
-		serveSettings(t, api, `{"gracehours": 24, "allowedusernames": "@oleh"}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 24, "allowedusernames": "@oleh"}`)
 		serveOldServer(api)
 		api.On("LogWarn", mock.Anything, "username", "anna").Return().Once()
 		start(t, p)
@@ -77,9 +77,9 @@ func TestPlugin_RefusesLoginsWithout2FA(t *testing.T) {
 
 func TestPlugin_AcceptsSettings(t *testing.T) {
 	cases := []struct{ name, raw string }{
-		{"number", `{"gracehours": 24, "allowedusernames": ""}`},
-		{"number typed as text", `{"gracehours": "24", "allowedusernames": ""}`},
-		{"nobody is allowed", `{"gracehours": 0, "allowedusernames": null}`},
+		{"number", `{"mode": "enforce", "gracehours": 24, "allowedusernames": ""}`},
+		{"number typed as text", `{"mode": "enforce", "gracehours": "24", "allowedusernames": ""}`},
+		{"nobody is allowed", `{"mode": "enforce", "gracehours": 0, "allowedusernames": null}`},
 	}
 
 	for _, tc := range cases {
@@ -95,9 +95,11 @@ func TestPlugin_AcceptsSettings(t *testing.T) {
 func TestPlugin_RejectsSettings(t *testing.T) {
 	cases := []struct{ name, raw string }{
 		{"cannot be read", `null`},
-		{"negative grace", `{"gracehours": -1, "allowedusernames": ""}`},
-		{"empty grace", `{"gracehours": null, "allowedusernames": ""}`},
-		{"names are not text", `{"gracehours": 24, "allowedusernames": 5}`},
+		{"negative grace", `{"mode": "enforce", "gracehours": -1, "allowedusernames": ""}`},
+		{"empty grace", `{"mode": "enforce", "gracehours": null, "allowedusernames": ""}`},
+		{"unknown mode", `{"mode": "off", "gracehours": 24, "allowedusernames": ""}`},
+		{"mode is not text", `{"mode": 1, "gracehours": 24, "allowedusernames": ""}`},
+		{"names are not text", `{"mode": "enforce", "gracehours": 24, "allowedusernames": 5}`},
 	}
 
 	for _, tc := range cases {
@@ -112,7 +114,7 @@ func TestPlugin_RejectsSettings(t *testing.T) {
 
 func TestPlugin_DoesNotStartWithoutSettings(t *testing.T) {
 	p, api := newPlugin(t)
-	serveSettings(t, api, `{"gracehours": -1, "allowedusernames": ""}`)
+	serveSettings(t, api, `{"mode": "enforce", "gracehours": -1, "allowedusernames": ""}`)
 
 	require.Error(t, p.OnConfigurationChange())
 	assert.ErrorContains(t, p.OnActivate(), "settings")
@@ -121,8 +123,8 @@ func TestPlugin_DoesNotStartWithoutSettings(t *testing.T) {
 func TestPlugin_KeepsTheLastGoodSettings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, api := newPlugin(t)
-		serveSettings(t, api, `{"gracehours": 24, "allowedusernames": "oleh"}`)
-		serveSettings(t, api, `{"gracehours": -1, "allowedusernames": ""}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 24, "allowedusernames": "oleh"}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": -1, "allowedusernames": ""}`)
 		serveOldServer(api)
 		start(t, p)
 		defer stop(t, p)
@@ -136,8 +138,8 @@ func TestPlugin_KeepsTheLastGoodSettings(t *testing.T) {
 func TestPlugin_SweepsAfterASettingsChange(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, api := newPlugin(t)
-		serveSettings(t, api, `{"gracehours": 24, "allowedusernames": ""}`)
-		serveSettings(t, api, `{"gracehours": 1, "allowedusernames": ""}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 24, "allowedusernames": ""}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 1, "allowedusernames": ""}`)
 		serveOldServer(api)
 		start(t, p)
 
@@ -153,7 +155,7 @@ func TestPlugin_SweepsAfterASettingsChange(t *testing.T) {
 func TestPlugin_StopsSweeping(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, api := newPlugin(t)
-		serveSettings(t, api, `{"gracehours": 24, "allowedusernames": ""}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 24, "allowedusernames": ""}`)
 		serveOldServer(api)
 		start(t, p)
 
@@ -172,7 +174,7 @@ func TestPlugin_StopsAfterAFailedStart(t *testing.T) {
 func TestPlugin_AllowsTheLoginAfterAPanic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, api := newPlugin(t)
-		serveSettings(t, api, `{"gracehours": 24, "allowedusernames": ""}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 24, "allowedusernames": ""}`)
 		serveOldServer(api)
 		api.On("LogWarn", mock.Anything, "username", "anna").Panic("boom")
 		api.On("LogError", mock.Anything, "hook", "UserWillLogIn", "error", mock.Anything).Return().Once()
@@ -186,7 +188,7 @@ func TestPlugin_AllowsTheLoginAfterAPanic(t *testing.T) {
 func TestPlugin_AnswersTheCommandPrivately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, api := newPlugin(t)
-		serveSettings(t, api, `{"gracehours": 24, "allowedusernames": ""}`)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 24, "allowedusernames": ""}`)
 		serveOldServer(api)
 		api.On("HasPermissionTo", "caller", model.PermissionManageSystem).Return(false)
 		start(t, p)
@@ -202,5 +204,46 @@ func TestPlugin_AnswersTheCommandPrivately(t *testing.T) {
 			ResponseType: model.CommandResponseTypeEphemeral,
 			Text:         "Only system administrators can use this command.",
 		}, response)
+	})
+}
+
+func TestPlugin_RemindsByDefault(t *testing.T) {
+	cases := []struct{ name, raw string }{
+		{"no mode", `{"gracehours": 0, "allowedusernames": ""}`},
+		{"empty mode", `{"mode": null, "gracehours": 0, "allowedusernames": ""}`},
+		{"remind", `{"mode": "remind", "gracehours": 0, "allowedusernames": ""}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, api := newPlugin(t)
+				serveSettings(t, api, tc.raw)
+				api.On("GetConfig").Return(&model.Config{})
+				api.On("LogError", mock.Anything, "error", mock.Anything).Return()
+				api.On("KVDelete", "enforced_since").Return(nil).Once()
+				api.On("RegisterCommand", mock.Anything).Return(nil)
+				start(t, p)
+				defer stop(t, p)
+
+				assert.Empty(t, p.UserWillLogIn(&plugin.Context{}, anna))
+			})
+		})
+	}
+}
+
+func TestPlugin_ClearsTheStartWhenItGoesBackToReminding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, api := newPlugin(t)
+		serveSettings(t, api, `{"mode": "enforce", "gracehours": 24, "allowedusernames": ""}`)
+		serveSettings(t, api, `{"mode": "remind", "gracehours": 24, "allowedusernames": ""}`)
+		serveOldServer(api)
+		api.On("KVDelete", "enforced_since").Return(nil)
+		start(t, p)
+		defer stop(t, p)
+
+		require.NoError(t, p.OnConfigurationChange())
+
+		assert.Empty(t, p.UserWillLogIn(&plugin.Context{}, anna))
 	})
 }

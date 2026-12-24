@@ -11,9 +11,16 @@ import (
 	"github.com/mattermost/mattermost/server/public/model"
 )
 
-const maxGraceHours = 10 * 365 * 24
+const (
+	ModeRemind  = "remind"
+	ModeEnforce = "enforce"
+
+	maxGraceHours = 10 * 365 * 24
+)
 
 type Settings struct {
+	// Enforce is false in remind mode, where nobody is blocked.
+	Enforce bool
 	// Grace is the time people have to turn 2FA on.
 	Grace time.Duration
 	// Allowed holds the lowercase usernames that are never blocked.
@@ -21,7 +28,16 @@ type Settings struct {
 }
 
 // Parse reads the settings as an administrator types them.
-func Parse(graceHours, allowed string) (Settings, error) {
+func Parse(mode, graceHours, allowed string) (Settings, error) {
+	if mode != ModeRemind && mode != ModeEnforce {
+		return Settings{}, fmt.Errorf(
+			"the setting Mode must be %q or %q, got %q",
+			ModeRemind,
+			ModeEnforce,
+			mode,
+		)
+	}
+
 	hours, err := strconv.Atoi(graceHours)
 	if err != nil || hours < 0 || hours > maxGraceHours {
 		return Settings{}, fmt.Errorf(
@@ -33,7 +49,11 @@ func Parse(graceHours, allowed string) (Settings, error) {
 		return r == ',' || unicode.IsSpace(r)
 	})
 
-	settings := Settings{Grace: time.Duration(hours) * time.Hour, Allowed: make(map[string]bool, len(names))}
+	settings := Settings{
+		Enforce: mode == ModeEnforce,
+		Grace:   time.Duration(hours) * time.Hour,
+		Allowed: make(map[string]bool, len(names)),
+	}
 	for _, name := range names {
 		settings.Allowed[strings.ToLower(strings.TrimPrefix(name, "@"))] = true
 	}
@@ -43,7 +63,7 @@ func Parse(graceHours, allowed string) (Settings, error) {
 
 // Blocks reports whether user must be kept out.
 func (s Settings) Blocks(user *model.User, start, now time.Time) bool {
-	return Lacks2FA(user) && !s.Allows(user) && !now.Before(s.BlockedFrom(user, start))
+	return s.Enforce && Lacks2FA(user) && !s.Allows(user) && !now.Before(s.BlockedFrom(user, start))
 }
 
 // Allows reports whether the settings exempt user from the rule.

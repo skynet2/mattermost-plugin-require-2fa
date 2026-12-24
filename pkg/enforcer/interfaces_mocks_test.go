@@ -14,6 +14,7 @@ import (
 	reflect "reflect"
 	time "time"
 
+	model "github.com/mattermost/mattermost/server/public/model"
 	sessions "github.com/skynet2/mattermost-plugin-require-2fa/pkg/sessions"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -94,4 +95,42 @@ func (m *MockGrants) Until(userID string) (time.Time, error) {
 func (mr *MockGrantsMockRecorder) Until(userID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Until", reflect.TypeOf((*MockGrants)(nil).Until), userID)
+}
+
+// MockReminders is a mock of Reminders interface.
+type MockReminders struct {
+	ctrl     *gomock.Controller
+	recorder *MockRemindersMockRecorder
+	isgomock struct{}
+}
+
+// MockRemindersMockRecorder is the mock recorder for MockReminders.
+type MockRemindersMockRecorder struct {
+	mock *MockReminders
+}
+
+// NewMockReminders creates a new mock instance.
+func NewMockReminders(ctrl *gomock.Controller) *MockReminders {
+	mock := &MockReminders{ctrl: ctrl}
+	mock.recorder = &MockRemindersMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockReminders) EXPECT() *MockRemindersMockRecorder {
+	return m.recorder
+}
+
+// Remind mocks base method.
+func (m *MockReminders) Remind(user *model.User, deadline time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Remind", user, deadline)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Remind indicates an expected call of Remind.
+func (mr *MockRemindersMockRecorder) Remind(user, deadline any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Remind", reflect.TypeOf((*MockReminders)(nil).Remind), user, deadline)
 }

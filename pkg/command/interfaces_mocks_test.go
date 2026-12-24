@@ -41,6 +41,20 @@ func (m *MockEnforcer) EXPECT() *MockEnforcerMockRecorder {
 	return m.recorder
 }
 
+// Enforces mocks base method.
+func (m *MockEnforcer) Enforces() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Enforces")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// Enforces indicates an expected call of Enforces.
+func (mr *MockEnforcerMockRecorder) Enforces() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Enforces", reflect.TypeOf((*MockEnforcer)(nil).Enforces))
+}
+
 // Without2FA mocks base method.
 func (m *MockEnforcer) Without2FA(ctx context.Context) ([]enforcer.Person, error) {
 	m.ctrl.T.Helper()

@@ -1,0 +1,134 @@
+// Package reminders asks people in a private message to turn on two-factor authentication.
+package reminders
+
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/mattermost/mattermost/server/public/model"
+)
+
+const (
+	pause     = 24 * time.Hour
+	keyPrefix = "reminded_"
+
+	// The names are those of the web and desktop apps in English.
+	steps = "How to turn it on:\n" +
+		"1. Open Mattermost in a browser or in the desktop app. The phone app cannot do this.\n" +
+		"2. Click your profile picture and choose **Profile > Security**.\n" +
+		"3. Next to **Multi-factor Authentication** click **Edit**, then **Add MFA to Account**.\n" +
+		"4. Scan the QR code with an authenticator app, enter the code it shows and click **Save**."
+)
+
+// Server is the part of the plugin API that reminders need.
+type Server interface {
+	EnsureBotUser(bot *model.Bot) (string, error)
+	GetDirectChannel(userID1, userID2 string) (*model.Channel, *model.AppError)
+	CreatePost(post *model.Post) (*model.Post, *model.AppError)
+	KVGet(key string) ([]byte, *model.AppError)
+	KVSetWithOptions(key string, value []byte, options model.PluginKVSetOptions) (bool, *model.AppError)
+}
+
+// Reminders is not safe for concurrent use.
+type Reminders struct {
+	server Server
+	botID  string
+}
+
+func New(server Server) *Reminders {
+	return &Reminders{server: server}
+}
+
+// Remind sends the user a message, unless they got one in the last 24 hours. The deadline is the zero time
+// if there is none.
+func (r *Reminders) Remind(user *model.User, deadline time.Time) error {
+	if err := r.ensureBot(); err != nil {
+		return err
+	}
+
+	// Recorded before sending: after a crash or a failure a missing message is better than a repeated one.
+	first, err := r.record(user.Id)
+	if err != nil || !first {
+		return err
+	}
+
+	channel, appErr := r.server.GetDirectChannel(r.botID, user.Id)
+	if appErr != nil {
+		return fmt.Errorf("open a direct channel: %w", appErr)
+	}
+
+	_, appErr = r.server.CreatePost(&model.Post{
+		UserId:    r.botID,
+		ChannelId: channel.Id,
+		Message:   text(user.Username, deadline),
+	})
+	if appErr != nil {
+		return fmt.Errorf("send a reminder: %w", appErr)
+	}
+
+	return nil
+}
+
+func (r *Reminders) ensureBot() error {
+	if r.botID != "" {
+		return nil
+	}
+
+	botID, err := r.server.EnsureBotUser(&model.Bot{
+		Username:    "require-2fa",
+		DisplayName: "2FA reminder",
+		Description: "Reminds people to turn on two-factor authentication.",
+	})
+	if err != nil {
+		return fmt.Errorf("create the bot @require-2fa: %w", err)
+	}
+
+	r.botID = botID
+
+	return nil
+}
+
+// record returns false if the user got a reminder recently.
+func (r *Reminders) record(userID string) (bool, error) {
+	key := keyPrefix + userID
+
+	// The atomic write below is enough, but it makes PostgreSQL log an error each time the key exists.
+	recent, appErr := r.server.KVGet(key)
+	if appErr != nil {
+		return false, fmt.Errorf("read the last reminder: %w", appErr)
+	}
+
+	if recent != nil {
+		return false, nil
+	}
+
+	first, appErr := r.server.KVSetWithOptions(key, []byte("1"), model.PluginKVSetOptions{
+		Atomic:          true,
+		ExpireInSeconds: int64(pause / time.Second),
+	})
+	if appErr != nil {
+		return false, fmt.Errorf("record a reminder: %w", appErr)
+	}
+
+	return first, nil
+}
+
+func text(username string, deadline time.Time) string {
+	message := fmt.Sprintf("Hi @%s! Your account does not have two-factor authentication (2FA) yet. "+
+		"It keeps your account safe even if someone learns your password, so please turn it on.", username)
+
+	if !deadline.IsZero() {
+		hours := int(math.Ceil(time.Until(deadline).Hours()))
+
+		unit := "hours"
+		if hours == 1 {
+			unit = "hour"
+		}
+
+		message += fmt.Sprintf("\n\n**If it is still off in %d %s, you will be logged out.** "+
+			"After that only an administrator can let you back in.", hours, unit)
+	}
+
+	return message + "\n\n" + steps
+}

@@ -38,6 +38,13 @@ func newFixture(t *testing.T, admin bool) fixture {
 	return fixture{api: api, enforcer: NewMockEnforcer(ctrl), grants: NewMockGrants(ctrl)}
 }
 
+func newFixtureInMode(t *testing.T, enforces bool) fixture {
+	f := newFixture(t, true)
+	f.enforcer.EXPECT().Enforces().Return(enforces).AnyTimes()
+
+	return f
+}
+
 func (f fixture) execute(text string) string {
 	return command.NewHandler(f.enforcer, f.grants, f.api).Execute(context.Background(), callerID, text)
 }
@@ -65,7 +72,7 @@ func TestExecute_Help(t *testing.T) {
 func TestExecute_List(t *testing.T) {
 	t.Run("shows when each person is blocked", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			f := newFixture(t, true)
+			f := newFixtureInMode(t, true)
 			f.enforcer.EXPECT().Without2FA(gomock.Any()).Return([]enforcer.Person{
 				{Username: "anna", BlockedFrom: time.Now()},
 				{Username: "ci-runner", Allowed: true},
@@ -80,7 +87,7 @@ func TestExecute_List(t *testing.T) {
 	})
 
 	t.Run("nobody", func(t *testing.T) {
-		f := newFixture(t, true)
+		f := newFixtureInMode(t, true)
 		f.enforcer.EXPECT().Without2FA(gomock.Any()).Return(nil, nil)
 
 		assert.Equal(t, "Everyone who can use 2FA has it.", f.execute("/2fa list"))
@@ -91,7 +98,7 @@ func TestExecute_List(t *testing.T) {
 		for i := range people {
 			people[i] = enforcer.Person{Username: fmt.Sprintf("user%d", i)}
 		}
-		f := newFixture(t, true)
+		f := newFixtureInMode(t, true)
 		f.enforcer.EXPECT().Without2FA(gomock.Any()).Return(people, nil)
 
 		got := f.execute("/2fa list")
@@ -103,14 +110,14 @@ func TestExecute_List(t *testing.T) {
 
 func TestExecute_ListFails(t *testing.T) {
 	t.Run("2fa is turned off on the server", func(t *testing.T) {
-		f := newFixture(t, true)
+		f := newFixtureInMode(t, true)
 		f.enforcer.EXPECT().Without2FA(gomock.Any()).Return(nil, enforcer.Err2FAOff)
 
 		assert.Contains(t, f.execute("/2fa list"), "turned off on this server")
 	})
 
 	t.Run("other error", func(t *testing.T) {
-		f := newFixture(t, true)
+		f := newFixtureInMode(t, true)
 		f.enforcer.EXPECT().Without2FA(gomock.Any()).Return(nil, errors.New("database is down"))
 		f.api.On("LogError", mock.Anything, "error", "database is down").Return()
 
@@ -119,7 +126,7 @@ func TestExecute_ListFails(t *testing.T) {
 }
 
 func TestExecute_Grant(t *testing.T) {
-	f := newFixture(t, true)
+	f := newFixtureInMode(t, true)
 	f.api.On("GetUsersByUsernames", []string{"anna", "maria"}).Return([]*model.User{
 		{Id: "id-maria", Username: "maria", MfaActive: true},
 		{Id: "id-anna", Username: "anna"},
@@ -135,11 +142,11 @@ func TestExecute_Grant(t *testing.T) {
 
 func TestExecute_GrantRejected(t *testing.T) {
 	t.Run("no users", func(t *testing.T) {
-		assert.Contains(t, newFixture(t, true).execute("/2fa grant"), "Usage: `/2fa grant @user...`")
+		assert.Contains(t, newFixtureInMode(t, true).execute("/2fa grant"), "Usage: `/2fa grant @user...`")
 	})
 
 	t.Run("unknown user", func(t *testing.T) {
-		f := newFixture(t, true)
+		f := newFixtureInMode(t, true)
 		f.api.On("GetUsersByUsernames", []string{"anna", "nobody"}).
 			Return([]*model.User{{Id: "id-anna", Username: "anna"}}, nil)
 
@@ -149,7 +156,7 @@ func TestExecute_GrantRejected(t *testing.T) {
 
 func TestExecute_GrantFails(t *testing.T) {
 	t.Run("users cannot be read", func(t *testing.T) {
-		f := newFixture(t, true)
+		f := newFixtureInMode(t, true)
 		f.api.On("GetUsersByUsernames", []string{"anna"}).
 			Return(nil, model.NewAppError("test", "test.error", nil, "", http.StatusInternalServerError))
 		f.api.On("LogError", mock.Anything, "error", mock.Anything).Return()
@@ -158,7 +165,7 @@ func TestExecute_GrantFails(t *testing.T) {
 	})
 
 	t.Run("grant cannot be saved", func(t *testing.T) {
-		f := newFixture(t, true)
+		f := newFixtureInMode(t, true)
 		f.api.On("GetUsersByUsernames", []string{"anna"}).
 			Return([]*model.User{{Id: "id-anna", Username: "anna"}}, nil)
 		f.grants.EXPECT().Give("id-anna").Return(errors.New("database is down"))
@@ -175,4 +182,22 @@ func TestDefinition(t *testing.T) {
 	assert.Equal(t, "2fa", definition.Trigger)
 	assert.True(t, definition.AutoComplete)
 	assert.Equal(t, model.SystemAdminRoleId, definition.AutocompleteData.RoleID)
+}
+
+func TestExecute_RemindMode(t *testing.T) {
+	t.Run("list", func(t *testing.T) {
+		f := newFixtureInMode(t, false)
+		f.enforcer.EXPECT().Without2FA(gomock.Any()).Return([]enforcer.Person{
+			{Username: "anna"}, {Username: "ci-runner", Allowed: true},
+		}, nil)
+
+		assert.Equal(t, "Remind mode is on, so nobody is blocked.\n\nPeople without 2FA: 2\n"+
+			"* `@anna`\n"+
+			"* `@ci-runner`: on the allowed list", f.execute("/2fa list"))
+	})
+
+	t.Run("grant changes nothing", func(t *testing.T) {
+		assert.Equal(t, "Remind mode is on, so nobody is blocked. Nothing was changed.",
+			newFixtureInMode(t, false).execute("/2fa grant @anna"))
+	})
 }

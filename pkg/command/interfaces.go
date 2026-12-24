@@ -11,6 +11,8 @@ import (
 //go:generate go tool mockgen -destination interfaces_mocks_test.go -package command_test -source=interfaces.go -exclude_interfaces Server
 
 type Enforcer interface {
+	// Enforces is false in remind mode, where nobody is blocked.
+	Enforces() bool
 	Without2FA(ctx context.Context) ([]enforcer.Person, error)
 }
 
